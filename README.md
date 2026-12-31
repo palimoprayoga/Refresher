@@ -32,14 +32,33 @@ There is also a **Restart File Explorer** button for a stuck taskbar or desktop,
 
 Windows 10 or 11. It uses the .NET Framework 4 that comes with Windows, so there is nothing else to install. Some items need administrator access; the app has a **Run as admin** button for that.
 
-## Build
+## How to install
 
-Run `build.bat`. It uses the C# compiler that ships with Windows and creates `Refresher.exe`.
+There is no ready-made download yet, so you create the app from the code. It takes a few clicks and no coding.
 
-To build the installer, install [NSIS](https://nsis.sourceforge.io), then run:
+**1. Get the app**
+
+1. On this page, click **Code**, then **Download ZIP**.
+2. Extract the ZIP file.
+3. Open the extracted folder and double-click `build.bat`. If Windows shows a security warning, that is because the file came from the internet.
+4. Wait for `Selesai: Refresher.exe` ("Done"), then press any key.
+
+`Refresher.exe` is now in the same folder. Double-click it to use Refresher without installing anything.
+
+**2. Make an installer (optional)**
+
+Do this if you want Refresher installed like any other program.
+
+1. Install [NSIS](https://nsis.sourceforge.io) with its default settings.
+2. Open the `installer` folder, right-click `Refresher.nsi` and choose **Compile NSIS Script**. On Windows 11 it may be under **Show more options**.
+3. Double-click the new `RefresherSetup.exe` in the same folder and follow the steps.
+
+If you prefer the command line, run this from the main folder instead of step 2:
 
 ```
-makensis installer\Refresher.nsi
+"C:\Program Files (x86)\NSIS\makensis.exe" installer\Refresher.nsi
 ```
 
-This creates `installer\RefresherSetup.exe`.
+**Uninstall**
+
+If you used the installer, remove Refresher from **Settings > Apps**. If you only ran `Refresher.exe`, delete the folder.
