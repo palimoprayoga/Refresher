@@ -1,6 +1,6 @@
 # Refresher
 
-A small Windows cleaner with a sage green, see-through window. It clears files Windows and your apps no longer need, and uninstalls programs from the same window.
+A small Windows cleaner with a clear glass window. It clears files Windows and your apps no longer need, and uninstalls programs from the same window.
 
 ![Refresher cleaner page](docs/cleaner.png)
 
@@ -26,7 +26,11 @@ Nothing is selected when the app opens, and it always asks before deleting. File
 
 Lists installed programs from the same place as Control Panel, with Uninstall, Change and Repair, search and sorting.
 
-There is also a **Restart File Explorer** button for a stuck taskbar or desktop, and a transparency slider.
+**Also in the window**
+
+- **Restart File Explorer** fixes a stuck taskbar or desktop.
+- **Transparency** makes the glass clearer or darker.
+- **Blur** softens whatever is behind the window.
 
 ## Requirements
 
@@ -34,31 +38,21 @@ Windows 10 or 11. It uses the .NET Framework 4 that comes with Windows, so there
 
 ## How to install
 
-There is no ready-made download yet, so you create the app from the code. It takes a few clicks and no coding.
+1. Download `RefresherSetup.exe` from [Releases](https://github.com/palimoprayoga/Refresher/releases/latest).
+2. Double-click it and follow the steps.
 
-**1. Get the app**
+The installer is not code-signed, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**.
 
-1. On this page, click **Code**, then **Download ZIP**.
-2. Extract the ZIP file.
-3. Open the extracted folder and double-click `build.bat`. If Windows shows a security warning, that is because the file came from the internet.
-4. Wait for `Selesai: Refresher.exe` ("Done"), then press any key.
+To remove Refresher, open **Settings > Apps** and uninstall it there.
 
-`Refresher.exe` is now in the same folder. Double-click it to use Refresher without installing anything.
+## Build it yourself
 
-**2. Make an installer (optional)**
+1. Click **Code**, then **Download ZIP**, and extract it.
+2. Double-click `build.bat`. It uses the C# compiler that ships with Windows. Wait for `Selesai: Refresher.exe` ("Done").
+3. Run `Refresher.exe`. It works without installing.
 
-Do this if you want Refresher installed like any other program.
+To make the installer too, install [NSIS](https://nsis.sourceforge.io), then right-click `installer\Refresher.nsi` and choose **Compile NSIS Script**.
 
-1. Install [NSIS](https://nsis.sourceforge.io) with its default settings.
-2. Open the `installer` folder, right-click `Refresher.nsi` and choose **Compile NSIS Script**. On Windows 11 it may be under **Show more options**.
-3. Double-click the new `RefresherSetup.exe` in the same folder and follow the steps.
+## Credits
 
-If you prefer the command line, run this from the main folder instead of step 2:
-
-```
-"C:\Program Files (x86)\NSIS\makensis.exe" installer\Refresher.nsi
-```
-
-**Uninstall**
-
-If you used the installer, remove Refresher from **Settings > Apps**. If you only ran `Refresher.exe`, delete the folder.
+Text is set in [Figtree](https://github.com/erikdkennedy/figtree), included under the [SIL Open Font License](fonts/OFL.txt).

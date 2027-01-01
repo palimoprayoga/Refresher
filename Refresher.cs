@@ -5,6 +5,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -20,8 +22,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Refresher")]
 [assembly: AssemblyProduct("Refresher")]
 [assembly: AssemblyDescription("System cleaner for Windows")]
-[assembly: AssemblyVersion("4.1.0.0")]
-[assembly: AssemblyFileVersion("4.1.0.0")]
+[assembly: AssemblyVersion("5.3.0.0")]
+[assembly: AssemblyFileVersion("5.3.0.0")]
 
 namespace RefresherApp
 {
@@ -443,52 +445,325 @@ namespace RefresherApp
     }
 
     // ------------------------------------------------------------- tampilan
+    // Jendela ini benar-benar bening: setiap kontrol menggambar lengkap dengan alpha,
+    // lalu Windows (DWM) menggabungkannya dengan apa pun yang ada di belakang jendela.
+    sealed class Kanvas : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct Info
+        {
+            public int ukuran, lebar, tinggi;
+            public short bidang, bit;
+            public int kompresi, besar, x, y, warna, penting, palet;
+        }
+        [DllImport("gdi32.dll")]
+        static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")]
+        static extern IntPtr CreateDIBSection(IntPtr dc, ref Info i, uint pakai, out IntPtr bit, IntPtr berkas, uint geser);
+        [DllImport("gdi32.dll")]
+        static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+        [DllImport("gdi32.dll")]
+        static extern bool DeleteObject(IntPtr o);
+        [DllImport("gdi32.dll")]
+        static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")]
+        static extern bool BitBlt(IntPtr dc, int x, int y, int w, int h, IntPtr asal, int ax, int ay, int cara);
+
+        public readonly Graphics G;
+        readonly Graphics tujuan;
+        readonly Rectangle bagian;
+        readonly IntPtr dc, dib, dulu;
+        readonly Bitmap gambar;
+
+        public Kanvas(PaintEventArgs e, int w, int h, Rectangle panel)
+        {
+            tujuan = e.Graphics; bagian = e.ClipRectangle;
+            Info i = new Info();
+            i.ukuran = Marshal.SizeOf(typeof(Info)); i.lebar = w; i.tinggi = -h; i.bidang = 1; i.bit = 32;
+            IntPtr bit;
+            dc = CreateCompatibleDC(IntPtr.Zero);
+            dib = CreateDIBSection(dc, ref i, 0, out bit, IntPtr.Zero, 0);
+            if (dib == IntPtr.Zero) { DeleteDC(dc); throw new OutOfMemoryException(); }
+            dulu = SelectObject(dc, dib);
+            gambar = new Bitmap(w, h, w * 4, PixelFormat.Format32bppPArgb, bit);
+            G = Graphics.FromImage(gambar);
+            G.SmoothingMode = SmoothingMode.AntiAlias;
+            G.Clear(Gaya.Dasar);
+            if (panel.Height > 0)
+            {
+                using (Brush b = new SolidBrush(Gaya.Kelam)) G.FillRectangle(b, 0, 0, w, h);
+                using (Brush b = Gaya.Kilau(panel)) G.FillRectangle(b, 0, 0, w, h);
+            }
+        }
+
+        public void Dispose()
+        {
+            G.Flush(FlushIntention.Sync);
+            G.Dispose(); gambar.Dispose();
+            IntPtr t = tujuan.GetHdc();
+            // SRCCOPY menyalin 32 bit utuh, termasuk alpha.
+            BitBlt(t, bagian.X, bagian.Y, bagian.Width, bagian.Height, dc, bagian.X, bagian.Y, 0x00CC0020);
+            tujuan.ReleaseHdc(t);
+            SelectObject(dc, dulu); DeleteObject(dib); DeleteDC(dc);
+        }
+    }
+
+    // Font Figtree (lisensi SIL OFL) ikut di dalam aplikasi, jadi tampilannya sama di semua Windows.
+    static class Aksara
+    {
+        static readonly PrivateFontCollection koleksi = new PrivateFontCollection();
+        static readonly FontFamily biasa = Muat("figtree-text.ttf", "Figtree Refresher Text"), tebal = Muat("figtree-bold.ttf", "Figtree Refresher Bold");
+
+        static FontFamily Muat(string berkas, string nama)
+        {
+            try
+            {
+                using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream(berkas))
+                {
+                    byte[] b = new byte[s.Length];
+                    int n = 0;
+                    while (n < b.Length) { int k = s.Read(b, n, b.Length - n); if (k <= 0) break; n += k; }
+                    IntPtr p = Marshal.AllocCoTaskMem(b.Length);      // harus tetap ada selama aplikasi berjalan
+                    Marshal.Copy(b, 0, p, b.Length);
+                    koleksi.AddMemoryFont(p, b.Length);
+                }
+                foreach (FontFamily f in koleksi.Families) if (f.Name == nama) return f;
+            }
+            catch (Exception e) { Program.Catat("font: " + e.Message); }
+            return null;
+        }
+
+        public static Font Buat(bool kuat, float ukuran)
+        {
+            FontFamily f = kuat ? tebal : biasa;
+            return f != null ? new Font(f, ukuran) : new Font(kuat ? "Segoe UI Semibold" : "Segoe UI", ukuran);
+        }
+
+        // Nama program bisa memakai huruf yang tidak ada di Figtree (Jepang, Rusia, dan lain-lain).
+        public static bool Ada(string s)
+        {
+            foreach (char c in s)
+                if (!(c >= ' ' && c < 127 || c >= 160 && c < 256 || "\u2013\u2014\u2018\u2019\u201c\u201d\u2022\u2026\u20ac\u2122".IndexOf(c) >= 0)) return false;
+            return true;
+        }
+
+        // Font yang sama dalam ukuran piksel, diperbesar untuk digambar halus.
+        public static Font Besar(Font f, string s, int kali)
+        {
+            float px = f.SizeInPoints * 96f * Gaya.Skala / 72f * kali;
+            return Ada(s) ? new Font(f.FontFamily, px, FontStyle.Regular, GraphicsUnit.Pixel)
+                : new Font(f.Name.EndsWith("Bold", StringComparison.Ordinal) ? "Segoe UI Semibold" : "Segoe UI", px, FontStyle.Regular, GraphicsUnit.Pixel);
+        }
+    }
+
     static class Gaya
     {
-        public static readonly Color Latar = Color.FromArgb(64, 76, 66);
-        public static readonly Color Gelap = Color.FromArgb(38, 48, 40);
-        public static readonly Color Sisi = Color.FromArgb(55, 66, 57);
-        public static readonly Color Kartu = Color.FromArgb(77, 91, 79);
-        public static readonly Color KartuHover = Color.FromArgb(84, 99, 86);
-        public static readonly Color Kotak = Color.FromArgb(90, 105, 92);
-        public static readonly Color KotakHover = Color.FromArgb(108, 125, 109);
-        public static readonly Color Garis = Color.FromArgb(95, 111, 97);
-        public static readonly Color Teks = Color.FromArgb(248, 250, 246);
-        public static readonly Color Redup = Color.FromArgb(222, 231, 218);
-        public static readonly Color Aksen = Color.FromArgb(207, 223, 190);
-        public static readonly Color AksenHover = Color.FromArgb(220, 234, 206);
-        public static readonly Color AksenGelap = Color.FromArgb(96, 116, 93);
-        public static readonly Color Peringatan = Color.FromArgb(252, 218, 158);
+        public static readonly Color Teks = Color.White;
+        public static readonly Color Pudar = Color.FromArgb(150, 255, 255, 255);
+        public static readonly Color Gelap = Color.FromArgb(28, 28, 30);
+        public static readonly Color Sorot = Color.FromArgb(34, 255, 255, 255);
+        public static readonly Color Menu = Color.FromArgb(44, 44, 46);
+        public static readonly Color MenuSorot = Color.FromArgb(72, 72, 76);
+        public static readonly Color MenuTepi = Color.FromArgb(96, 96, 100);
+        public const int GarisTipis = 56, GarisPanel = 124, GarisTombol = 128;
+        // Badan kacanya jernih. Yang diatur hanya seberapa gelap, tanpa abu-abu yang membuatnya keruh.
+        public static Color Dasar = Color.FromArgb(0, 0, 0, 0);
+        // Lembar panel lebih gelap dari badan jendela, supaya tulisan terbaca di wallpaper berwarna.
+        public static Color Kelam = Color.FromArgb(118, 0, 0, 0);
         public static float Skala = 1f;
-        public const TextFormatFlags Baris = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine
-            | TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter;
+        public const TextFormatFlags Baris = TextFormatFlags.Default;
 
         public static int S(int n) { return (int)Math.Round(n * Skala); }
 
-        public static GraphicsPath Bulat(Rectangle r, int rad) { return Bulat(r, rad, rad); }
-
-        public static GraphicsPath Bulat(Rectangle r, int atas, int bawah)
+        public static GraphicsPath Bulat(Rectangle r, int rad)
         {
             GraphicsPath g = new GraphicsPath();
-            if (atas > 0)
-            {
-                g.AddArc(r.X, r.Y, atas * 2, atas * 2, 180, 90);
-                g.AddArc(r.Right - atas * 2, r.Y, atas * 2, atas * 2, 270, 90);
-            }
-            else { g.AddLine(r.X, r.Y, r.Right, r.Y); }
-            if (bawah > 0)
-            {
-                g.AddArc(r.Right - bawah * 2, r.Bottom - bawah * 2, bawah * 2, bawah * 2, 0, 90);
-                g.AddArc(r.X, r.Bottom - bawah * 2, bawah * 2, bawah * 2, 90, 90);
-            }
-            else { g.AddLine(r.Right, r.Bottom, r.X, r.Bottom); }
+            int d = Math.Max(1, rad * 2);
+            g.AddArc(r.X, r.Y, d, d, 180, 90);
+            g.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            g.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            g.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
             g.CloseFigure();
             return g;
         }
 
+        static Color Putih(int a) { return Color.FromArgb(Math.Max(0, Math.Min(255, a)), 255, 255, 255); }
+
+        // Pantulan tipis di permukaan: terang di bibir atas, lalu langsung jernih.
+        public static LinearGradientBrush Kilau(Rectangle r)
+        {
+            LinearGradientBrush b = new LinearGradientBrush(Rectangle.Inflate(r, 1, 1), Color.White, Color.White, LinearGradientMode.Vertical);
+            ColorBlend c = new ColorBlend();
+            c.Positions = new float[] { 0, .1f, .45f, 1 };
+            c.Colors = new Color[] { Putih(30), Putih(13), Putih(5), Putih(11) };
+            b.InterpolationColors = c;
+            return b;
+        }
+
+        // Cahaya jatuh dari kiri atas dan keluar di kanan bawah, seperti tepi kaca yang dipoles.
+        public static Pen PenaTepi(RectangleF r, int alpha, float tebal)
+        {
+            r.Inflate(2, 2);
+            LinearGradientBrush b = new LinearGradientBrush(r, Color.White, Color.White, LinearGradientMode.ForwardDiagonal);
+            ColorBlend c = new ColorBlend();
+            c.Positions = new float[] { 0, .22f, .5f, .8f, 1 };
+            c.Colors = new Color[] { Putih(alpha * 2), Putih(alpha), Putih(alpha / 2), Putih(alpha * 3 / 4), Putih(alpha * 7 / 4) };
+            b.InterpolationColors = c;
+            using (b) return new Pen(b, tebal);
+        }
+
+        public static void Tepi(Graphics g, GraphicsPath p, int alpha)
+        {
+            using (Pen b = new Pen(Color.FromArgb(alpha / 2, 0, 0, 0), S(1) + 2)) g.DrawPath(b, p);
+            using (Pen t = PenaTepi(p.GetBounds(), alpha, S(1))) g.DrawPath(t, p);
+        }
+
+        // Tebalnya kaca: cahaya yang terkumpul di sisi dalam tepi, bagian tengahnya tetap jernih.
+        public static void Lembar(Graphics g, GraphicsPath p, int alpha, int dalam, bool kilau)
+        {
+            RectangleF k = p.GetBounds();
+            if (kilau) using (Brush b = Kilau(Rectangle.Round(k))) g.FillPath(b, p);
+            GraphicsState st = g.Save();
+            g.SetClip(p, CombineMode.Intersect);
+            for (int i = dalam; i >= 1; i--)
+                using (Pen t = PenaTepi(k, alpha * (dalam + 1 - i) / (dalam * 5), S(1) * 2 * i + 1)) g.DrawPath(t, p);
+            g.Restore(st);
+            Tepi(g, p, alpha);
+        }
+
+        public static void Isi(Graphics g, GraphicsPath p, Color c)
+        {
+            using (Pen b = new Pen(Color.FromArgb(70, 0, 0, 0), S(1) + 2)) g.DrawPath(b, p);
+            using (Brush b = new SolidBrush(c)) g.FillPath(b, p);
+        }
+
+        public static void Alas(Graphics g, GraphicsPath p) { using (Brush b = new SolidBrush(Kelam)) g.FillPath(b, p); }
+
+        public static void Panel(Graphics g, Rectangle r)
+        {
+            using (GraphicsPath p = Bulat(r, S(12))) { Alas(g, p); Lembar(g, p, GarisPanel, 4, true); }
+        }
+
+        static readonly Dictionary<string, Bitmap> simpanan = new Dictionary<string, Bitmap>();
+        static readonly Dictionary<string, int> lebarTeks = new Dictionary<string, int>();
+        const int Pinggir = 4, Kali = 4;
+
+        static StringFormat Format()
+        {
+            StringFormat f = new StringFormat(StringFormat.GenericTypographic);
+            f.FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoClip;
+            f.LineAlignment = StringAlignment.Center;
+            f.Trimming = StringTrimming.None;
+            return f;
+        }
+
+        // Semua tulisan lewat sini. Hurufnya digambar empat kali lebih besar lalu dihaluskan,
+        // jadi tebal dan jaraknya rata, kemudian diberi bayangan agar terbaca di latar apa pun.
+        public static void Tulis(Graphics g, string s, Font f, Rectangle r, Color c, TextFormatFlags fl)
+        {
+            if (string.IsNullOrEmpty(s) || r.Width <= 0 || r.Height <= 0) return;
+            s = Muat(g, s, f, r.Width, fl);
+            int lebar = Lebar(g, s, f) + 2;
+            int x = (fl & TextFormatFlags.Right) != 0 ? r.Right - lebar + 1
+                : (fl & TextFormatFlags.HorizontalCenter) != 0 ? r.X + (r.Width - lebar) / 2 : r.X;
+            string kunci = s + "|" + f.Name + f.SizeInPoints + "|" + r.Height + "|" + c.ToArgb();
+            Bitmap b;
+            if (!simpanan.TryGetValue(kunci, out b))
+            {
+                if (simpanan.Count > 600) { foreach (Bitmap q in simpanan.Values) q.Dispose(); simpanan.Clear(); }
+                b = Huruf(s, f, lebar, r.Height, c);
+                simpanan[kunci] = b;
+            }
+            g.DrawImageUnscaled(b, x - Pinggir, r.Y - Pinggir);
+        }
+
+        static Bitmap Huruf(string s, Font f, int w, int h, Color c)
+        {
+            int W = w + 2 * Pinggir, H = h + 2 * Pinggir, K = Kali;
+            int[] px = new int[W * H], besar = new int[W * K * H * K];
+            using (Bitmap m = new Bitmap(W * K, H * K, PixelFormat.Format32bppRgb))
+            {
+                using (Graphics mg = Graphics.FromImage(m))
+                using (Font bf = Aksara.Besar(f, s, K))
+                using (StringFormat sf = Format())
+                {
+                    mg.Clear(Color.Black);
+                    mg.TextRenderingHint = TextRenderingHint.AntiAlias;
+                    mg.DrawString(s, bf, Brushes.White, new RectangleF(Pinggir * K, Pinggir * K, w * K * 2, h * K), sf);
+                }
+                BitmapData d = m.LockBits(new Rectangle(0, 0, W * K, H * K), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+                Marshal.Copy(d.Scan0, besar, 0, besar.Length);
+                m.UnlockBits(d);
+            }
+            float[] a = new float[px.Length];
+            bool terang = c.R > 127;
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++)
+                {
+                    int n = 0;
+                    for (int v = 0; v < K; v++)
+                        for (int u = 0; u < K; u++) n += besar[(y * K + v) * W * K + x * K + u] & 255;
+                    a[y * W + x] = (float)Math.Pow(n / (255.0 * K * K), .85);
+                }
+            float[] bayang = terang ? Kabur(Kabur(a, W, H), W, H) : null;
+            for (int i = 0; i < px.Length; i++)
+            {
+                float t = a[i] * c.A / 255f, b = terang ? Math.Min(.72f, bayang[i] * 1.8f) * c.A / 255f * (1 - t) : 0;
+                px[i] = (int)(255 * (t + b) + .5f) << 24 | (int)(c.R * t + .5f) << 16 | (int)(c.G * t + .5f) << 8 | (int)(c.B * t + .5f);
+            }
+            Bitmap o = new Bitmap(W, H, PixelFormat.Format32bppPArgb);
+            BitmapData e = o.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+            Marshal.Copy(px, 0, e.Scan0, px.Length);
+            o.UnlockBits(e);
+            return o;
+        }
+
+        // Memendekkan teks yang tidak muat. Untuk lokasi folder, bagian tengahnya yang dihilangkan.
+        static string Muat(Graphics g, string s, Font f, int lebar, TextFormatFlags fl)
+        {
+            bool jalur = (fl & TextFormatFlags.PathEllipsis) != 0;
+            if (!jalur && (fl & TextFormatFlags.EndEllipsis) == 0 || Lebar(g, s, f) <= lebar + 1) return s;
+            int kiri = jalur ? Math.Min(3, s.Length) : 0, a = 0, b = s.Length - kiri;
+            while (a < b)
+            {
+                int m = (a + b + 1) / 2;
+                if (Lebar(g, Potong(s, m, kiri, jalur), f) <= lebar) a = m; else b = m - 1;
+            }
+            return Potong(s, a, kiri, jalur);
+        }
+        static string Potong(string s, int n, int kiri, bool jalur)
+        {
+            return jalur ? s.Substring(0, kiri) + "\u2026" + s.Substring(s.Length - n) : s.Substring(0, n).TrimEnd(new char[] { ' ' }) + "\u2026";
+        }
+
+        static float[] Kabur(float[] a, int w, int h)
+        {
+            float[] b = new float[a.Length];
+            for (int y = 1; y < h - 1; y++)
+                for (int x = 1; x < w - 1; x++)
+                {
+                    int i = y * w + x;
+                    b[i] = (a[i] * 2 + a[i - 1] + a[i + 1] + a[i - w] * 2 + a[i + w] + a[i - w - 1] + a[i - w + 1]) / 9f;
+                }
+            return b;
+        }
+
         public static int Lebar(Graphics g, string s, Font f)
         {
-            return TextRenderer.MeasureText(g, s, f, new Size(9999, 99), Baris).Width;
+            if (s.Length == 0) return 0;
+            string kunci = s + "|" + f.Name + f.SizeInPoints;
+            int n;
+            if (lebarTeks.TryGetValue(kunci, out n)) return n;
+            if (lebarTeks.Count > 4000) lebarTeks.Clear();
+            using (Bitmap m = new Bitmap(1, 1, PixelFormat.Format32bppRgb))
+            using (Graphics mg = Graphics.FromImage(m))
+            using (Font bf = Aksara.Besar(f, s, Kali))
+            using (StringFormat sf = Format())
+            {
+                mg.TextRenderingHint = TextRenderingHint.AntiAlias;
+                n = (int)Math.Ceiling(mg.MeasureString(s, bf, new PointF(0, 0), sf).Width / Kali);
+            }
+            return lebarTeks[kunci] = n;
         }
 
         public static string Ukuran(long b)
@@ -511,7 +786,14 @@ namespace RefresherApp
             GraphicsState st = g.Save();
             g.TranslateTransform(r.X, r.Y);
             g.ScaleTransform(r.Width / 24f, r.Height / 24f);
-            using (Pen p = new Pen(warna, 1.8f))
+            if (warna.R > 127) Lukis(g, ikon, Color.FromArgb(warna.A * 120 / 255, 0, 0, 0), 4f);
+            Lukis(g, ikon, warna, 1.9f);
+            g.Restore(st);
+        }
+
+        static void Lukis(Graphics g, Ikon ikon, Color warna, float tebal)
+        {
+            using (Pen p = new Pen(warna, tebal))
             {
                 p.StartCap = p.EndCap = LineCap.Round;
                 p.LineJoin = LineJoin.Round;
@@ -574,7 +856,6 @@ namespace RefresherApp
                         break;
                 }
             }
-            g.Restore(st);
         }
 
         static PointF[] T(params float[] v)
@@ -584,22 +865,79 @@ namespace RefresherApp
             return h;
         }
 
-        public static void KotakIkon(Graphics g, Ikon ikon, Rectangle r, Color isi, Color warna)
+        // Kosong = hanya garis tepi. Aktif = kotak putih dengan ikon gelap.
+        public static void KotakIkon(Graphics g, Ikon ikon, Rectangle r, bool aktif)
         {
-            using (GraphicsPath p = Bulat(r, S(8))) using (Brush b = new SolidBrush(isi)) g.FillPath(b, p);
+            using (GraphicsPath p = Bulat(r, S(10)))
+                if (aktif) Isi(g, p, Teks);
+                else Lembar(g, p, 110, 3, true);
             int pad = (int)(r.Width * .25f);
-            GambarIkon(g, ikon, Rectangle.Inflate(r, -pad, -pad), warna);
+            GambarIkon(g, ikon, Rectangle.Inflate(r, -pad, -pad), aktif ? Gelap : Teks);
+        }
+
+        public static void Sakelar(Graphics g, Rectangle s, bool nyala, bool cincin)
+        {
+            int kn = s.Height - S(6);
+            using (GraphicsPath p = Bulat(s, s.Height / 2))
+                if (nyala) Isi(g, p, Teks);
+                else
+                {
+                    using (Brush b = new SolidBrush(Color.FromArgb(90, 0, 0, 0))) g.FillPath(b, p);
+                    Lembar(g, p, 170, 2, false);
+                }
+            if (!nyala) using (Brush b = new SolidBrush(Color.FromArgb(70, 0, 0, 0))) g.FillEllipse(b, s.X + S(3) - 1, s.Y + S(3) - 1, kn + 2, kn + 2);
+            using (Brush b = new SolidBrush(nyala ? Gelap : Teks))
+                g.FillEllipse(b, nyala ? s.Right - kn - S(3) : s.X + S(3), s.Y + S(3), kn, kn);
+            if (cincin) using (GraphicsPath p = Bulat(Rectangle.Inflate(s, S(4), S(4)), s.Height / 2 + S(4))) Tepi(g, p, 255);
+        }
+
+        public static object BacaSetelan(string nama)
+        {
+            try { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Refresher")) return k == null ? null : k.GetValue(nama); }
+            catch (Exception) { return null; }
+        }
+        public static void SimpanSetelan(string nama, int nilai)
+        {
+            try { using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Refresher")) k.SetValue(nama, nilai); }
+            catch (Exception) { }
         }
     }
 
-    abstract class Interaktif : Control
+    // Dasar semua kontrol: menggambar sendiri ke kanvas beralpha, tanpa latar bawaan Windows.
+    class Lapisan : Control
+    {
+        public Lapisan()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
+                | ControlStyles.Opaque | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.Selectable | ControlStyles.OptimizedDoubleBuffer, false);
+            BackColor = Color.Black; ForeColor = Gaya.Teks;
+            TabStop = false;
+        }
+        protected sealed override void OnPaint(PaintEventArgs e)
+        {
+            if (Width < 1 || Height < 1 || e.ClipRectangle.Width < 1 || e.ClipRectangle.Height < 1) return;
+            using (Kanvas k = new Kanvas(e, Width, Height, Panel)) Gambar(k.G);
+        }
+        // Letak panel kaca di belakang kontrol ini (dalam koordinat kontrol), supaya kilaunya menyambung.
+        protected virtual Rectangle Panel
+        {
+            get
+            {
+                if (Parent is Kepala || Parent is Pita || Parent is KartuExplorer || Parent is Sisi) return new Rectangle(1 - Left, 1 - Top, Parent.Width - 3, Parent.Height - 3);
+                if (Parent is Tabel) return new Rectangle(-Left - Gaya.S(4), -Top - Gaya.S(4), Parent.Width + Gaya.S(8), Parent.Height + Gaya.S(8));
+                return Rectangle.Empty;
+            }
+        }
+        protected virtual void Gambar(Graphics g) { }
+    }
+
+    abstract class Interaktif : Lapisan
     {
         protected bool hover;
         protected Interaktif()
         {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
-                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw
-                | ControlStyles.Selectable, true);
+            SetStyle(ControlStyles.Selectable, true);
             // Klik cepat dua kali dihitung dua klik biasa.
             SetStyle(ControlStyles.StandardDoubleClick, false);
             TabStop = true;
@@ -624,15 +962,15 @@ namespace RefresherApp
     class BarisTarget : Interaktif
     {
         public readonly Target Target;
-        public bool Dipilih, Pertama, Terakhir;
+        public bool Dipilih;
+        public int Urutan, Jumlah;
         public Hasil Pindaian;
         public event EventHandler PilihanBerubah;
         string ukuran = "", status;
-        Color warnaStatus = Gaya.Redup;
-        readonly Font fNama = new Font("Segoe UI Semibold", 11f);
-        readonly Font fKet = new Font("Segoe UI", 9.5f);
-        readonly Font fKecil = new Font("Segoe UI", 8.75f);
-        readonly Font fUkuran = new Font("Segoe UI Semibold", 8.75f);
+        readonly Font fNama = Aksara.Buat(true, 11f);
+        readonly Font fKet = Aksara.Buat(false, 9.5f);
+        readonly Font fKecil = Aksara.Buat(false, 8.75f);
+        readonly Font fUkuran = Aksara.Buat(true, 8.75f);
 
         public BarisTarget(Target t)
         {
@@ -642,9 +980,9 @@ namespace RefresherApp
         }
 
         // status null = tampilkan lokasi folder.
-        public void Tampilkan(string uk, string st, Color warna)
+        public void Tampilkan(string uk, string st)
         {
-            ukuran = uk; status = st; warnaStatus = warna;
+            ukuran = uk; status = st;
             Aksesibilitas();
             Invalidate();
         }
@@ -663,46 +1001,37 @@ namespace RefresherApp
             base.OnClick(e);
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void Gambar(Graphics g)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Gaya.Latar);
-            int rad = Gaya.S(10);
-            Rectangle r = new Rectangle(0, 0, Width - 1, Height - (Terakhir ? 1 : 0));
-            using (GraphicsPath p = Gaya.Bulat(r, Pertama ? rad : 0, Terakhir ? rad : 0))
-            using (Brush b = new SolidBrush(hover && Enabled ? Gaya.KartuHover : Gaya.Kartu)) g.FillPath(b, p);
-            if (!Terakhir) using (Pen p = new Pen(Gaya.Garis)) g.DrawLine(p, 0, Height - 1, Width, Height - 1);
+            // Bingkai satu panel utuh; tiap baris hanya menggambar potongannya sendiri.
+            using (GraphicsPath p = Gaya.Bulat(new Rectangle(1, 1 - Urutan * Height, Width - 3, Jumlah * Height - 3), Gaya.S(12)))
+            {
+                Gaya.Alas(g, p);
+                if (hover && Enabled) using (Brush b = new SolidBrush(Gaya.Sorot)) g.FillPath(b, p);
+                Gaya.Lembar(g, p, Gaya.GarisPanel, 4, true);
+            }
+            if (Urutan < Jumlah - 1)
+                using (Pen p = new Pen(Color.FromArgb(Gaya.GarisTipis, 255, 255, 255))) g.DrawLine(p, 1, Height - 1, Width - 2, Height - 1);
 
-            int k = Gaya.S(40), kiri = Gaya.S(20);
-            Gaya.KotakIkon(g, Target.Ikon, new Rectangle(kiri, (Height - k) / 2, k, k),
-                Dipilih ? Gaya.AksenGelap : Gaya.Kotak, Dipilih ? Gaya.Aksen : Gaya.Redup);
+            int k = Gaya.S(40), kiri = Gaya.S(18);
+            Gaya.KotakIkon(g, Target.Ikon, new Rectangle(kiri, (Height - k) / 2, k, k), Dipilih);
 
-            // Sakelar
-            int sw = Gaya.S(42), sh = Gaya.S(24);
-            Rectangle s = new Rectangle(Width - Gaya.S(22) - sw, (Height - sh) / 2, sw, sh);
-            using (GraphicsPath p = Gaya.Bulat(s, sh / 2))
-            using (Brush b = new SolidBrush(Dipilih ? Gaya.Aksen : Gaya.KotakHover)) g.FillPath(b, p);
-            int kn = sh - Gaya.S(6);
-            int kx = Dipilih ? s.Right - kn - Gaya.S(3) : s.X + Gaya.S(3);
-            using (Brush b = new SolidBrush(Dipilih ? Gaya.Gelap : Gaya.Teks)) g.FillEllipse(b, kx, s.Y + Gaya.S(3), kn, kn);
-            if (Cincin)
-                using (GraphicsPath p = Gaya.Bulat(Rectangle.Inflate(s, Gaya.S(3), Gaya.S(3)), sh / 2 + Gaya.S(3)))
-                using (Pen pn = new Pen(Gaya.Teks, Gaya.S(1))) g.DrawPath(pn, p);
+            int sw = Gaya.S(44), sh = Gaya.S(24);
+            Rectangle s = new Rectangle(Width - Gaya.S(20) - sw, (Height - sh) / 2, sw, sh);
+            Gaya.Sakelar(g, s, Dipilih, Cincin);
 
             int x = kiri + k + Gaya.S(18), lebar = s.X - Gaya.S(16) - x;
-            int y = (Height - Gaya.S(66)) / 2;
+            int y = (Height - Gaya.S(62)) / 2;
             TextFormatFlags el = Gaya.Baris | TextFormatFlags.EndEllipsis;
-            TextRenderer.DrawText(g, Target.Nama, fNama, new Rectangle(x, y, lebar, Gaya.S(24)), Gaya.Teks, el);
-            TextRenderer.DrawText(g, Target.Keterangan, fKet, new Rectangle(x, y + Gaya.S(24), lebar, Gaya.S(21)), Gaya.Redup, el);
-            int y3 = y + Gaya.S(46), t3 = Gaya.S(20), x3 = x;
+            Gaya.Tulis(g, Target.Nama, fNama, new Rectangle(x, y, lebar, Gaya.S(23)), Gaya.Teks, el);
+            Gaya.Tulis(g, Target.Keterangan, fKet, new Rectangle(x, y + Gaya.S(23), lebar, Gaya.S(20)), Gaya.Teks, el);
+            int y3 = y + Gaya.S(43), t3 = Gaya.S(19), x3 = x;
             if (ukuran.Length > 0)
             {
-                TextRenderer.DrawText(g, ukuran, fUkuran, new Rectangle(x3, y3, lebar, t3), Gaya.Aksen, Gaya.Baris);
+                Gaya.Tulis(g, ukuran, fUkuran, new Rectangle(x3, y3, lebar, t3), Gaya.Teks, Gaya.Baris);
                 x3 += Gaya.Lebar(g, ukuran, fUkuran) + Gaya.S(14);
             }
-            TextRenderer.DrawText(g, status ?? Target.Lokasi, fKecil, new Rectangle(x3, y3, x + lebar - x3, t3),
-                status == null ? Gaya.Redup : warnaStatus,
+            Gaya.Tulis(g, status ?? Target.Lokasi, status == null ? fKecil : fUkuran, new Rectangle(x3, y3, x + lebar - x3, t3), Gaya.Teks,
                 Gaya.Baris | (status == null ? TextFormatFlags.PathEllipsis : TextFormatFlags.EndEllipsis));
         }
     }
@@ -710,127 +1039,111 @@ namespace RefresherApp
     class Tombol : Interaktif
     {
         readonly bool utama;
-        public Color Alas = Gaya.Kartu;
+        readonly Font huruf = Aksara.Buat(true, 9.75f);
         public void Tekan() { OnClick(EventArgs.Empty); }
         public Tombol(string teks, bool utama)
         {
             this.utama = utama;
             Text = teks;
             AccessibleRole = AccessibleRole.PushButton;
-            Font = new Font("Segoe UI Semibold", 9.75f);
         }
         protected override void OnTextChanged(EventArgs e) { Invalidate(); base.OnTextChanged(e); }
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void Gambar(Graphics g)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Alas);
-            Rectangle r = new Rectangle(1, 1, Width - 3, Height - 3);
-            Color isi = utama ? (hover ? Gaya.AksenHover : Gaya.Aksen) : (hover ? Gaya.KotakHover : Gaya.Kotak);
-            Color teks = utama ? Gaya.Gelap : Gaya.Teks;
-            if (!Enabled) { isi = Gaya.Kotak; teks = Gaya.Redup; }
-            using (GraphicsPath p = Gaya.Bulat(r, Gaya.S(8)))
+            Rectangle r = new Rectangle(2, 2, Width - 5, Height - 5);
+            bool isi = utama && Enabled;
+            using (GraphicsPath p = Gaya.Bulat(r, Gaya.S(10)))
             {
-                using (Brush b = new SolidBrush(isi)) g.FillPath(b, p);
-                if (Cincin) using (Pen pn = new Pen(Gaya.Teks, Gaya.S(1))) g.DrawPath(pn, p);
+                if (isi) Gaya.Isi(g, p, hover ? Color.FromArgb(222, 222, 226) : Gaya.Teks);
+                else
+                {
+                    if (Panel.Height == 0) Gaya.Alas(g, p);
+                    if (hover && Enabled) using (Brush b = new SolidBrush(Gaya.Sorot)) g.FillPath(b, p);
+                    Gaya.Lembar(g, p, Cincin ? 255 : Enabled ? Gaya.GarisTombol : Gaya.GarisTipis, 3, Enabled);
+                }
+                if (isi && Cincin) using (GraphicsPath d = Gaya.Bulat(Rectangle.Inflate(r, -Gaya.S(3), -Gaya.S(3)), Gaya.S(7)))
+                    using (Pen pn = new Pen(Gaya.Gelap, Gaya.S(1))) g.DrawPath(pn, d);
             }
-            TextRenderer.DrawText(g, Text, Font, r, teks, TextFormatFlags.HorizontalCenter
-                | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            Gaya.Tulis(g, Text, huruf, r, isi ? Gaya.Gelap : Enabled ? Gaya.Teks : Gaya.Pudar, TextFormatFlags.HorizontalCenter);
         }
     }
 
-    class Kepala : Control
+    // Panel menu di kiri.
+    class Sisi : Lapisan
+    {
+        protected override void Gambar(Graphics g) { Gaya.Panel(g, new Rectangle(1, 1, Width - 3, Height - 3)); }
+    }
+
+    class Kepala : Lapisan
     {
         string baris1 = "", label = "", nilai = "";
-        readonly Font fJudul = new Font("Segoe UI Semibold", 14f);
-        readonly Font fTeks = new Font("Segoe UI", 9.5f);
-        readonly Font fNilai = new Font("Segoe UI Semibold", 9.5f);
+        readonly Font fJudul = Aksara.Buat(true, 14f);
+        readonly Font fTeks = Aksara.Buat(false, 9.5f);
+        readonly Font fNilai = Aksara.Buat(true, 9.5f);
         public int BatasKanan;
         readonly Ikon ikon;
         readonly string judul;
 
-        public Kepala(Ikon ikon, string judul)
-        {
-            this.ikon = ikon; this.judul = judul;
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
-                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-        }
+        public Kepala(Ikon ikon, string judul) { this.ikon = ikon; this.judul = judul; }
         public void Isi(string b1, string lbl, string nl)
         {
             baris1 = b1; label = lbl; nilai = nl;
             AccessibleName = b1 + ". " + lbl + nl;
             Invalidate();
         }
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void Gambar(Graphics g)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Gaya.Latar);
-            using (GraphicsPath p = Gaya.Bulat(new Rectangle(0, 0, Width - 1, Height - 1), Gaya.S(10)))
-            using (Brush b = new SolidBrush(Gaya.Kartu)) g.FillPath(b, p);
-            int k = Gaya.S(52), kiri = Gaya.S(20);
-            Gaya.KotakIkon(g, ikon, new Rectangle(kiri, (Height - k) / 2, k, k), Gaya.AksenGelap, Gaya.Aksen);
-            int x = kiri + k + Gaya.S(18), y = (Height - Gaya.S(72)) / 2, w = BatasKanan - x;
+            Gaya.Panel(g, new Rectangle(1, 1, Width - 3, Height - 3));
+            int k = Gaya.S(52), kiri = Gaya.S(18);
+            Gaya.KotakIkon(g, ikon, new Rectangle(kiri, (Height - k) / 2, k, k), false);
+            int x = kiri + k + Gaya.S(18), y = (Height - Gaya.S(68)) / 2, w = BatasKanan - x;
             TextFormatFlags el = Gaya.Baris | TextFormatFlags.EndEllipsis;
-            TextRenderer.DrawText(g, judul, fJudul, new Rectangle(x, y, w, Gaya.S(28)), Gaya.Teks, el);
-            TextRenderer.DrawText(g, baris1, fTeks, new Rectangle(x, y + Gaya.S(29), w, Gaya.S(21)), Gaya.Redup, el);
-            int lw = label.Length == 0 ? 0 : Gaya.Lebar(g, label, fTeks);
-            TextRenderer.DrawText(g, label, fTeks, new Rectangle(x, y + Gaya.S(51), w, Gaya.S(21)), Gaya.Redup, el);
-            TextRenderer.DrawText(g, nilai, fNilai, new Rectangle(x + lw + (lw > 0 ? Gaya.S(5) : 0), y + Gaya.S(51), w - lw, Gaya.S(21)), Gaya.Aksen, el);
+            Gaya.Tulis(g, judul, fJudul, new Rectangle(x, y, w, Gaya.S(28)), Gaya.Teks, el);
+            Gaya.Tulis(g, baris1, fTeks, new Rectangle(x, y + Gaya.S(28), w, Gaya.S(20)), Gaya.Teks, el);
+            int lw = label.Length == 0 ? 0 : Gaya.Lebar(g, label, fTeks) + Gaya.S(5);
+            Gaya.Tulis(g, label, fTeks, new Rectangle(x, y + Gaya.S(48), w, Gaya.S(20)), Gaya.Teks, el);
+            Gaya.Tulis(g, nilai, fNilai, new Rectangle(x + lw, y + Gaya.S(48), w - lw, Gaya.S(20)), Gaya.Teks, el);
         }
     }
 
     // Pita di bawah kepala, hanya muncul kalau aplikasi berjalan tanpa izin administrator.
-    class Pita : Control
+    class Pita : Lapisan
     {
         public readonly Tombol Tombol = new Tombol("Run as admin", false);
-        readonly Font f = new Font("Segoe UI", 9.5f);
-        public Pita()
+        readonly Font f = Aksara.Buat(false, 9.5f);
+        public Pita() { Controls.Add(Tombol); }
+        protected override void Gambar(Graphics g)
         {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
-                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            Controls.Add(Tombol);
-        }
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Gaya.Latar);
-            using (GraphicsPath p = Gaya.Bulat(new Rectangle(0, 0, Width - 1, Height - 1), Gaya.S(10)))
-            using (Brush b = new SolidBrush(Gaya.Kartu)) g.FillPath(b, p);
-            int x = Gaya.S(20);
-            TextRenderer.DrawText(g, "Some locations need administrator access.", f,
-                new Rectangle(x, 0, Tombol.Left - x, Height), Gaya.Peringatan, Gaya.Baris | TextFormatFlags.EndEllipsis);
+            Gaya.Panel(g, new Rectangle(1, 1, Width - 3, Height - 3));
+            int k = Gaya.S(20), x = Gaya.S(18);
+            Gaya.GambarIkon(g, Ikon.Peringatan, new Rectangle(x, (Height - k) / 2, k, k), Gaya.Teks);
+            x += k + Gaya.S(12);
+            Gaya.Tulis(g, "Some locations need administrator access.", f,
+                new Rectangle(x, 0, Tombol.Left - x, Height), Gaya.Teks, Gaya.Baris | TextFormatFlags.EndEllipsis);
         }
     }
 
     // Kartu tindakan di paling bawah: bukan pembersih, jadi tidak ikut "Select all".
-    class KartuExplorer : Control
+    class KartuExplorer : Lapisan
     {
         public readonly Tombol Tombol = new Tombol("Restart", false);
-        readonly Font fNama = new Font("Segoe UI Semibold", 11f);
-        readonly Font fKet = new Font("Segoe UI", 9.5f);
+        readonly Font fNama = Aksara.Buat(true, 11f);
+        readonly Font fKet = Aksara.Buat(false, 9.5f);
         public KartuExplorer()
         {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
-                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             Tombol.AccessibleName = "Restart File Explorer";
             Controls.Add(Tombol);
         }
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void Gambar(Graphics g)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Gaya.Latar);
-            using (GraphicsPath p = Gaya.Bulat(new Rectangle(0, 0, Width - 1, Height - 1), Gaya.S(10)))
-            using (Brush b = new SolidBrush(Gaya.Kartu)) g.FillPath(b, p);
-            int k = Gaya.S(40), kiri = Gaya.S(20), x = kiri + k + Gaya.S(18), y = (Height - Gaya.S(44)) / 2;
-            Gaya.KotakIkon(g, Ikon.Explorer, new Rectangle(kiri, (Height - k) / 2, k, k), Gaya.Kotak, Gaya.Redup);
+            Gaya.Panel(g, new Rectangle(1, 1, Width - 3, Height - 3));
+            int k = Gaya.S(40), kiri = Gaya.S(18), x = kiri + k + Gaya.S(18), y = (Height - Gaya.S(43)) / 2;
+            Gaya.KotakIkon(g, Ikon.Explorer, new Rectangle(kiri, (Height - k) / 2, k, k), false);
             int w = Tombol.Left - Gaya.S(12) - x;
             TextFormatFlags el = Gaya.Baris | TextFormatFlags.EndEllipsis;
-            TextRenderer.DrawText(g, "Restart File Explorer", fNama, new Rectangle(x, y, w, Gaya.S(24)), Gaya.Teks, el);
-            TextRenderer.DrawText(g, "Fixes a stuck taskbar or desktop. Open folder windows will close.", fKet,
-                new Rectangle(x, y + Gaya.S(24), w, Gaya.S(21)), Gaya.Redup, el);
+            Gaya.Tulis(g, "Restart File Explorer", fNama, new Rectangle(x, y, w, Gaya.S(23)), Gaya.Teks, el);
+            Gaya.Tulis(g, "Fixes a stuck taskbar or desktop. Open folder windows will close.", fKet,
+                new Rectangle(x, y + Gaya.S(23), w, Gaya.S(20)), Gaya.Teks, el);
         }
     }
 
@@ -871,15 +1184,99 @@ namespace RefresherApp
         }
     }
 
-    class Daftar : Panel
+    // Scrollbar tipis, dipakai daftar pembersih dan daftar program.
+    class Gulir : Lapisan
     {
-        public Daftar() { AutoScroll = true; DoubleBuffered = true; BackColor = Gaya.Latar; }
-        // Klik baris tidak menggeser daftar secara tiba-tiba kalau barisnya sudah terlihat.
-        protected override Point ScrollToControl(Control c)
+        int total, tampak, nilai, pegang = -1;
+        bool hover;
+        public event EventHandler Berubah;
+        public int Nilai { get { return nilai; } set { Setel(value); } }
+        public int Langkah = 40;
+
+        public void Ukur(int total, int tampak)
         {
-            if (c.Top >= 0 && c.Bottom <= ClientSize.Height) return DisplayRectangle.Location;
-            return base.ScrollToControl(c);
+            this.total = total; this.tampak = tampak;
+            Visible = total > tampak;
+            Setel(nilai);
+            Invalidate();
         }
+        void Setel(int n)
+        {
+            n = Math.Max(0, Math.Min(Math.Max(0, total - tampak), n));
+            if (n == nilai) return;
+            nilai = n;
+            Invalidate();
+            if (Berubah != null) Berubah(this, EventArgs.Empty);
+        }
+        public void Roda(MouseEventArgs e)
+        {
+            HandledMouseEventArgs h = e as HandledMouseEventArgs;
+            if (h != null) h.Handled = true;
+            int b = SystemInformation.MouseWheelScrollLines;
+            Setel(nilai - (int)Math.Round(e.Delta / 120.0 * (b < 0 ? tampak : b * Langkah / 2.0)));
+        }
+        int Panjang { get { return Math.Max(Gaya.S(28), (int)((long)Height * tampak / Math.Max(1, total))); } }
+        int Atas { get { return total <= tampak ? 0 : (int)((long)(Height - Panjang) * nilai / (total - tampak)); } }
+        void Ke(int atas) { if (Height > Panjang) Setel((int)((long)atas * (total - tampak) / (Height - Panjang))); }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            if (e.Y < Atas) Setel(nilai - tampak);
+            else if (e.Y > Atas + Panjang) Setel(nilai + tampak);
+            else pegang = e.Y - Atas;
+        }
+        protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); if (pegang >= 0) Ke(e.Y - pegang); }
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); pegang = -1; }
+        protected override void OnMouseWheel(MouseEventArgs e) { base.OnMouseWheel(e); Roda(e); }
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = false; Invalidate(); }
+        protected override void Gambar(Graphics g)
+        {
+            int l = Gaya.S(hover ? 8 : 5);
+            using (GraphicsPath p = Gaya.Bulat(new Rectangle((Width - l) / 2, Atas + 1, l, Panjang - 3), l / 2))
+            {
+                using (Brush b = new SolidBrush(Color.FromArgb(200, 255, 255, 255))) g.FillPath(b, p);
+                using (Pen n = new Pen(Color.FromArgb(60, 0, 0, 0))) g.DrawPath(n, p);
+            }
+        }
+    }
+
+    class Daftar : Lapisan
+    {
+        public readonly List<BarisTarget> Baris = new List<BarisTarget>();
+        readonly Gulir gulir = new Gulir();
+        public Daftar()
+        {
+            gulir.Berubah += delegate { Letakkan(); Update(); };
+            Controls.Add(gulir);
+        }
+        static int Tinggi { get { return Gaya.S(76); } }
+        public void Tambah(BarisTarget b)
+        {
+            b.Urutan = Baris.Count;
+            Baris.Add(b); Controls.Add(b);
+            foreach (BarisTarget x in Baris) x.Jumlah = Baris.Count;
+            b.GotFocus += delegate
+            {
+                if (b.Top < 0) gulir.Nilai += b.Top;
+                else if (b.Bottom > Height) gulir.Nilai += b.Bottom - Height;
+            };
+        }
+        public int TinggiIsi { get { return Baris.Count * Tinggi; } }
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            gulir.SetBounds(Width - Gaya.S(12), 0, Gaya.S(12), Height);
+            gulir.Ukur(TinggiIsi, Height);
+            Letakkan();
+        }
+        void Letakkan()
+        {
+            int w = Width - (TinggiIsi > Height ? Gaya.S(18) : 0);
+            for (int i = 0; i < Baris.Count; i++) Baris[i].SetBounds(0, i * Tinggi - gulir.Nilai, w, Tinggi);
+        }
+        protected override void OnMouseWheel(MouseEventArgs e) { base.OnMouseWheel(e); if (gulir.Visible) gulir.Roda(e); }
     }
 
     // ------------------------------------------------- Uninstall a program
@@ -1168,143 +1565,318 @@ namespace RefresherApp
         }
     }
 
-    class Tabel : ListView
+    // Daftar program: judul kolom, baris, pilihan, dan keyboard digambar serta diurus sendiri.
+    class Tabel : Lapisan
     {
+        static readonly string[] Judul = { "Name", "Publisher", "Installed On", "Size", "Version" };
+        readonly int[] lebar = new int[5];
+        readonly Gulir gulir = new Gulir();
+        readonly Font fJudul = Aksara.Buat(true, 9.25f);
+        readonly Font f = Aksara.Buat(false, 9.5f);
+        readonly Font fPilih = Aksara.Buat(true, 9.5f);
+        List<Aplikasi> isi = new List<Aplikasi>();
+        int pilih = -1, sorot = -1;
+        string ketikan = ""; DateTime waktuKetik;
         public int KolomUrut; public bool Turun;
-        readonly Font fKepala = new Font("Segoe UI Semibold", 9f);
+        public event EventHandler PilihanBerubah, Dijalankan, UrutanBerubah;
+
         public Tabel()
         {
-            DoubleBuffered = true;
-            View = View.Details; FullRowSelect = true; MultiSelect = false; HideSelection = false;
-            OwnerDraw = true; BorderStyle = BorderStyle.None;
-            BackColor = Gaya.Kartu; ForeColor = Gaya.Teks;
-            Font = new Font("Segoe UI", 9.5f);
-            // Tinggi baris ListView mengikuti ukuran gambar.
-            SmallImageList = new ImageList();
-            SmallImageList.ImageSize = new Size(1, Gaya.S(36));
-        }
-
-        [DllImport("user32.dll")]
-        static extern IntPtr SendMessageW(IntPtr h, int pesan, IntPtr w, IntPtr l);
-        [DllImport("user32.dll")]
-        static extern bool InvalidateRect(IntPtr h, IntPtr r, bool hapus);
-
-        // Judul kolom adalah jendela sendiri, jadi harus digambar ulang terpisah. 0x101F = LVM_GETHEADER.
-        public void SegarkanJudul()
-        {
-            if (IsHandleCreated) InvalidateRect(SendMessageW(Handle, 0x101F, IntPtr.Zero, IntPtr.Zero), IntPtr.Zero, true);
-        }
-
-        protected override void OnDrawColumnHeader(DrawListViewColumnHeaderEventArgs e)
-        {
-            Rectangle r = e.Bounds;
-            using (Brush b = new SolidBrush(Gaya.Kotak)) e.Graphics.FillRectangle(b, r);
-            using (Pen p = new Pen(Gaya.KotakHover)) e.Graphics.DrawLine(p, r.Right - 1, r.Y + Gaya.S(4), r.Right - 1, r.Bottom - Gaya.S(5));
-            bool kanan = e.Header.TextAlign == HorizontalAlignment.Right, urut = e.ColumnIndex == KolomUrut;
-            int pad = Gaya.S(10), panah = urut ? Gaya.S(16) : 0;
-            Rectangle t = new Rectangle(r.X + pad, r.Y, Math.Max(0, r.Width - 2 * pad - panah), r.Height);
-            TextRenderer.DrawText(e.Graphics, e.Header.Text, fKepala, t, urut ? Gaya.Teks : Gaya.Redup,
-                Gaya.Baris | TextFormatFlags.EndEllipsis | (kanan ? TextFormatFlags.Right : TextFormatFlags.Left));
-            if (!urut) return;
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            float x = r.Right - pad - Gaya.S(5), y = r.Y + r.Height / 2f, u = Gaya.S(4), a = Turun ? 1 : -1;
-            using (Pen p = new Pen(Gaya.Aksen, 1.6f * Gaya.Skala))
-                e.Graphics.DrawLines(p, new PointF[] { new PointF(x - u, y - a * u / 2), new PointF(x, y + a * u / 2), new PointF(x + u, y - a * u / 2) });
-        }
-
-        protected override void OnDrawItem(DrawListViewItemEventArgs e) { }
-
-        protected override void OnDrawSubItem(DrawListViewSubItemEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            Rectangle r = e.Bounds;
-            if (e.ColumnIndex == 0) r.Width = Columns[0].Width;
-            bool pilih = e.Item.Selected;
-            using (Brush b = new SolidBrush(pilih ? Gaya.AksenGelap : Gaya.Kartu)) g.FillRectangle(b, r);
-            using (Pen p = new Pen(Gaya.Garis)) g.DrawLine(p, r.X, r.Bottom - 1, r.Right, r.Bottom - 1);
-            int pad = Gaya.S(10), x = r.X + pad;
-            if (e.ColumnIndex == 0)
-            {
-                int k = Gaya.S(24);
-                Rectangle ik = new Rectangle(x, r.Y + (r.Height - k) / 2, k, k);
-                Bitmap gb = ((Aplikasi)e.Item.Tag).Gambar;
-                if (gb != null)
-                {
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.DrawImage(gb, ik);
-                }
-                else Gaya.GambarIkon(g, Ikon.Program, Rectangle.Inflate(ik, -Gaya.S(2), -Gaya.S(2)), Gaya.Redup);
-                x += k + Gaya.S(10);
-            }
-            TextRenderer.DrawText(g, e.SubItem.Text, Font, new Rectangle(x, r.Y, Math.Max(0, r.Right - pad - x), r.Height),
-                e.ColumnIndex == 0 || pilih ? Gaya.Teks : Gaya.Redup, Gaya.Baris | TextFormatFlags.EndEllipsis
-                | (Columns[e.ColumnIndex].TextAlign == HorizontalAlignment.Right ? TextFormatFlags.Right : TextFormatFlags.Left));
-        }
-    }
-
-    // Kotak cari dengan bentuk yang sama seperti tombol.
-    class KotakCari : Control
-    {
-        public readonly TextBox Isi = new TextBox();
-        readonly Font f = new Font("Segoe UI", 10f);
-        public KotakCari()
-        {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
-                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            Cursor = Cursors.IBeam;
-            Isi.BorderStyle = BorderStyle.None;
-            Isi.BackColor = Gaya.Kotak; Isi.ForeColor = Gaya.Teks; Isi.Font = f;
-            Isi.AccessibleName = "Search programs";
-            Isi.Visible = false;
-            Isi.TextChanged += delegate { Invalidate(); };
-            Isi.GotFocus += delegate { Invalidate(); };
-            Isi.LostFocus += delegate { Atur(); };
-            Isi.KeyDown += delegate(object o, KeyEventArgs e)
-            { if (e.KeyCode == Keys.Escape) { Isi.Text = ""; e.Handled = e.SuppressKeyPress = true; } };
-            Controls.Add(Isi);
             SetStyle(ControlStyles.Selectable, true);
             TabStop = true;
+            AccessibleRole = AccessibleRole.List;
+            gulir.Langkah = TinggiBaris;
+            gulir.Berubah += delegate { Invalidate(); };
+            Controls.Add(gulir);
+            Nama();
         }
-        void Atur() { Isi.Visible = Isi.TextLength > 0 || Isi.Focused; Invalidate(); }
-        public void Mulai() { Isi.Visible = true; Isi.Focus(); Isi.SelectAll(); }
-        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Mulai(); }
-        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); Mulai(); }
-        protected override void OnResize(EventArgs e)
+        protected override Rectangle Panel { get { return new Rectangle(-Gaya.S(4), -Gaya.S(4), Width + Gaya.S(8), Height + Gaya.S(8)); } }
+        static int TinggiJudul { get { return Gaya.S(36); } }
+        static int TinggiBaris { get { return Gaya.S(40); } }
+
+        public Aplikasi Terpilih { get { return pilih < 0 || pilih >= isi.Count ? null : isi[pilih]; } }
+
+        public void Isi(List<Aplikasi> l, string id)
         {
-            base.OnResize(e);
-            Isi.SetBounds(Gaya.S(38), (Height - Isi.PreferredHeight) / 2, Math.Max(10, Width - Gaya.S(50)), Isi.PreferredHeight);
+            isi = l; pilih = -1; sorot = -1;
+            for (int i = 0; i < l.Count && id != null; i++) if (l[i].Id == id) { pilih = i; break; }
+            Ukur();
+            if (pilih >= 0) Tampakkan();
+            Nama();
+            Invalidate();
+            if (PilihanBerubah != null) PilihanBerubah(this, EventArgs.Empty);
         }
-        protected override void OnPaint(PaintEventArgs e)
+
+        void Nama()
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Gaya.Latar);
-            using (GraphicsPath p = Gaya.Bulat(new Rectangle(1, 1, Width - 3, Height - 3), Gaya.S(8)))
+            Aplikasi a = Terpilih;
+            AccessibleName = a == null ? "Installed programs" : "Installed programs, " + a.Nama + ", " + (pilih + 1) + " of " + isi.Count;
+            if (IsHandleCreated) AccessibilityNotifyClients(AccessibleEvents.NameChange, -1);
+        }
+
+        void Pilih(int i)
+        {
+            i = Math.Max(-1, Math.Min(isi.Count - 1, i));
+            if (i == pilih) return;
+            pilih = i;
+            Tampakkan();
+            Nama();
+            Invalidate();
+            if (PilihanBerubah != null) PilihanBerubah(this, EventArgs.Empty);
+        }
+
+        void Tampakkan()
+        {
+            if (pilih < 0) return;
+            int y = pilih * TinggiBaris, h = Height - TinggiJudul;
+            if (y < gulir.Nilai) gulir.Nilai = y;
+            else if (y + TinggiBaris > gulir.Nilai + h) gulir.Nilai = y + TinggiBaris - h;
+        }
+
+        void Ukur()
+        {
+            int h = Math.Max(1, Height - TinggiJudul);
+            gulir.SetBounds(Width - Gaya.S(14), TinggiJudul + Gaya.S(2), Gaya.S(12), Math.Max(1, h - Gaya.S(4)));
+            gulir.Ukur(isi.Count * TinggiBaris, h);
+            int w = Width - (isi.Count * TinggiBaris > h ? Gaya.S(16) : 0);
+            lebar[2] = Gaya.S(112); lebar[3] = Gaya.S(92); lebar[4] = Gaya.S(128);
+            int sisa = Math.Max(Gaya.S(240), w - lebar[2] - lebar[3] - lebar[4]);
+            lebar[0] = sisa * 60 / 100; lebar[1] = sisa - lebar[0];
+        }
+        protected override void OnResize(EventArgs e) { base.OnResize(e); Ukur(); }
+
+        static string Teks(Aplikasi a, int k)
+        {
+            switch (k)
             {
-                using (Brush b = new SolidBrush(Gaya.Kotak)) g.FillPath(b, p);
-                if (Isi.Focused) using (Pen pn = new Pen(Gaya.Aksen, Gaya.S(1))) g.DrawPath(pn, p);
+                case 0: return a.Nama;
+                case 1: return a.Penerbit;
+                case 2: return a.Tanggal == null ? "" : a.Tanggal.Value.ToString("d MMM yyyy", CultureInfo.InvariantCulture);
+                case 3: return a.Ukuran < 0 ? "" : Gaya.Ukuran(a.Ukuran);
+                default: return a.Versi;
             }
+        }
+
+        int BarisDi(int y)
+        {
+            if (y < TinggiJudul) return -1;
+            int i = (y - TinggiJudul + gulir.Nilai) / TinggiBaris;
+            return i < isi.Count ? i : -1;
+        }
+        int KolomDi(int x) { int s = 0; for (int i = 0; i < 5; i++) { s += lebar[i]; if (x < s) return i; } return -1; }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            Focus();
+            base.OnMouseDown(e);
+            if (e.Y < TinggiJudul)
+            {
+                int k = KolomDi(e.X);
+                if (k < 0 || e.Button != MouseButtons.Left) return;
+                Turun = k == KolomUrut && !Turun;
+                KolomUrut = k;
+                if (UrutanBerubah != null) UrutanBerubah(this, EventArgs.Empty);
+                Invalidate();
+                return;
+            }
+            Pilih(BarisDi(e.Y));
+        }
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            base.OnMouseDoubleClick(e);
+            if (e.Button == MouseButtons.Left && BarisDi(e.Y) >= 0 && Dijalankan != null) Dijalankan(this, EventArgs.Empty);
+        }
+        protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); Sorot(BarisDi(e.Y)); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); Sorot(-1); }
+        void Sorot(int i) { if (i != sorot) { sorot = i; Invalidate(); } }
+        protected override void OnMouseWheel(MouseEventArgs e) { base.OnMouseWheel(e); if (gulir.Visible) gulir.Roda(e); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override void OnChangeUICues(UICuesEventArgs e) { base.OnChangeUICues(e); Invalidate(); }
+
+        protected override bool IsInputKey(Keys k)
+        {
+            return k == Keys.Up || k == Keys.Down || k == Keys.PageUp || k == Keys.PageDown || k == Keys.Home || k == Keys.End || base.IsInputKey(k);
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            int hal = Math.Max(1, (Height - TinggiJudul) / TinggiBaris - 1);
+            switch (e.KeyCode)
+            {
+                case Keys.Up: Pilih(Math.Max(0, pilih - 1)); break;
+                case Keys.Down: Pilih(pilih + 1); break;
+                case Keys.PageUp: Pilih(Math.Max(0, pilih - hal)); break;
+                case Keys.PageDown: Pilih(pilih + hal); break;
+                case Keys.Home: Pilih(0); break;
+                case Keys.End: Pilih(isi.Count - 1); break;
+                case Keys.Enter: if (Terpilih != null && Dijalankan != null) Dijalankan(this, EventArgs.Empty); break;
+                default: return;
+            }
+            e.Handled = true;
+        }
+        // Mengetik huruf melompat ke program yang namanya berawalan itu.
+        protected override void OnKeyPress(KeyPressEventArgs e)
+        {
+            base.OnKeyPress(e);
+            if (char.IsControl(e.KeyChar) || isi.Count == 0) return;
+            if ((DateTime.Now - waktuKetik).TotalSeconds > 1) ketikan = "";
+            waktuKetik = DateTime.Now;
+            ketikan += e.KeyChar;
+            int mulai = Math.Max(0, pilih) + (ketikan.Length == 1 && pilih >= 0 ? 1 : 0);
+            for (int n = 0; n < isi.Count; n++)
+            {
+                int i = (mulai + n) % isi.Count;
+                if (isi[i].Nama.StartsWith(ketikan, StringComparison.CurrentCultureIgnoreCase)) { Pilih(i); break; }
+            }
+            e.Handled = true;
+        }
+
+        protected override void Gambar(Graphics g)
+        {
+            int pad = Gaya.S(14), x = 0, tj = TinggiJudul;
+            TextFormatFlags el = Gaya.Baris | TextFormatFlags.EndEllipsis;
+            for (int k = 0; k < 5; k++)
+            {
+                bool urut = k == KolomUrut;
+                int panah = urut ? Gaya.S(16) : 0;
+                Rectangle t = new Rectangle(x + pad, 0, lebar[k] - pad - Gaya.S(4) - panah, tj);
+                if (k == 3) t.Width = lebar[k] - pad - Gaya.S(10) - panah;
+                Gaya.Tulis(g, Judul[k], fJudul, t, Gaya.Teks, el | (k == 3 ? TextFormatFlags.Right : TextFormatFlags.Left));
+                if (urut)
+                {
+                    float ax = k == 3 ? t.Right + Gaya.S(9) : t.X + Gaya.Lebar(g, Judul[k], fJudul) + Gaya.S(11), ay = tj / 2f, u = Gaya.S(4), a = Turun ? 1 : -1;
+                    using (Pen p = new Pen(Gaya.Teks, 1.6f * Gaya.Skala))
+                        g.DrawLines(p, new PointF[] { new PointF(ax - u, ay - a * u / 2), new PointF(ax, ay + a * u / 2), new PointF(ax + u, ay - a * u / 2) });
+                }
+                x += lebar[k];
+            }
+            using (Pen p = new Pen(Color.FromArgb(Gaya.GarisPanel, 255, 255, 255))) g.DrawLine(p, 0, tj - 1, Width, tj - 1);
+
+            int w = lebar[0] + lebar[1] + lebar[2] + lebar[3] + lebar[4];
+            g.SetClip(new Rectangle(0, tj, Width, Math.Max(0, Height - tj)));
+            for (int i = Math.Max(0, gulir.Nilai / TinggiBaris); i < isi.Count; i++)
+            {
+                int y = tj + i * TinggiBaris - gulir.Nilai;
+                if (y >= Height) break;
+                Aplikasi a = isi[i];
+                bool ya = i == pilih;
+                Rectangle r = new Rectangle(Gaya.S(4), y + Gaya.S(2), w - Gaya.S(8), TinggiBaris - Gaya.S(4));
+                if (ya || i == sorot)
+                    using (GraphicsPath p = Gaya.Bulat(r, Gaya.S(8)))
+                    using (Brush b = new SolidBrush(ya ? Gaya.Teks : Gaya.Sorot)) g.FillPath(b, p);
+                if (ya && Focused && ShowFocusCues)
+                    using (GraphicsPath p = Gaya.Bulat(Rectangle.Inflate(r, -Gaya.S(3), -Gaya.S(3)), Gaya.S(6)))
+                    using (Pen n = new Pen(Gaya.Gelap, Gaya.S(1))) g.DrawPath(n, p);
+                if (!ya && i != pilih - 1)
+                    using (Pen p = new Pen(Color.FromArgb(38, 255, 255, 255))) g.DrawLine(p, pad, y + TinggiBaris - 1, w - pad, y + TinggiBaris - 1);
+                Color c = ya ? Gaya.Gelap : Gaya.Teks;
+                x = 0;
+                for (int k = 0; k < 5; k++)
+                {
+                    int tx = x + pad;
+                    if (k == 0)
+                    {
+                        int s = Gaya.S(24);
+                        Rectangle ik = new Rectangle(tx, y + (TinggiBaris - s) / 2, s, s);
+                        if (a.Gambar != null)
+                        {
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.DrawImage(a.Gambar, ik);
+                        }
+                        else Gaya.GambarIkon(g, Ikon.Program, Rectangle.Inflate(ik, -Gaya.S(2), -Gaya.S(2)), c);
+                        tx += s + Gaya.S(10);
+                    }
+                    Gaya.Tulis(g, Teks(a, k), ya ? fPilih : f, new Rectangle(tx, y, x + lebar[k] - Gaya.S(k == 3 ? 10 : 4) - tx, TinggiBaris), c,
+                        el | (k == 3 ? TextFormatFlags.Right : TextFormatFlags.Left));
+                    x += lebar[k];
+                }
+            }
+            g.ResetClip();
+            if (isi.Count == 0 && Kosong != null)
+                Gaya.Tulis(g, Kosong, f, new Rectangle(pad, tj + Gaya.S(10), Width - 2 * pad, Gaya.S(28)), Gaya.Teks, el);
+        }
+        public string Kosong;
+    }
+
+    // Kotak cari. Mengetiknya lewat TextBox asli yang disembunyikan, tulisannya digambar sendiri supaya ikut bening.
+    class KotakCari : Lapisan
+    {
+        public readonly TextBox Isi = new TextBox();
+        readonly Font f = Aksara.Buat(false, 10f);
+        readonly System.Windows.Forms.Timer kedip = new System.Windows.Forms.Timer();
+        bool nyala;
+        int geser;
+        public KotakCari()
+        {
+            Cursor = Cursors.IBeam;
+            Isi.BorderStyle = BorderStyle.None;
+            Isi.AccessibleName = "Search programs";
+            Isi.TextChanged += delegate { Nyalakan(); };
+            Isi.GotFocus += delegate { kedip.Start(); Nyalakan(); };
+            Isi.LostFocus += delegate { kedip.Stop(); nyala = false; Invalidate(); };
+            Isi.KeyDown += delegate(object o, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape) { Isi.Text = ""; e.Handled = e.SuppressKeyPress = true; }
+                if (e.KeyCode == Keys.A && e.Control) { Isi.SelectAll(); e.Handled = e.SuppressKeyPress = true; }
+                if (IsHandleCreated) BeginInvoke(new MethodInvoker(Nyalakan));
+            };
+            kedip.Interval = Math.Max(200, SystemInformation.CaretBlinkTime);
+            kedip.Tick += delegate { nyala = !nyala; Invalidate(); };
+            Controls.Add(Isi);
+        }
+        void Nyalakan() { nyala = Isi.Focused; Invalidate(); }
+        public void Mulai() { Isi.Focus(); Isi.SelectAll(); Invalidate(); }
+        int X0 { get { return Gaya.S(40); } }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            Isi.Focus();
+            // Kursor ditaruh di huruf terdekat dengan titik klik.
+            int di = Isi.TextLength;
+            using (Graphics g = CreateGraphics())
+                for (int i = 0; i < Isi.TextLength; i++)
+                    if (X0 - geser + (Gaya.Lebar(g, Isi.Text.Substring(0, i), f) + Gaya.Lebar(g, Isi.Text.Substring(0, i + 1), f)) / 2 >= e.X) { di = i; break; }
+            Isi.Select(di, 0);
+            Nyalakan();
+        }
+        protected override void OnMouseDoubleClick(MouseEventArgs e) { base.OnMouseDoubleClick(e); Mulai(); }
+        protected override void OnResize(EventArgs e) { base.OnResize(e); Isi.SetBounds(-200, 0, 100, Isi.PreferredHeight); }
+        protected override void Gambar(Graphics g)
+        {
+            using (GraphicsPath p = Gaya.Bulat(new Rectangle(2, 2, Width - 5, Height - 5), Gaya.S(10))) { Gaya.Alas(g, p); Gaya.Lembar(g, p, Isi.Focused ? 255 : Gaya.GarisTombol, 3, true); }
             int k = Gaya.S(18);
-            Gaya.GambarIkon(g, Ikon.Cari, new Rectangle(Gaya.S(12), (Height - k) / 2, k, k), Gaya.Redup);
-            if (!Isi.Visible)
-                TextRenderer.DrawText(g, "Search programs", f, new Rectangle(Gaya.S(39), 0, Width - Gaya.S(50), Height), Gaya.Redup, Gaya.Baris);
+            Gaya.GambarIkon(g, Ikon.Cari, new Rectangle(Gaya.S(13), (Height - k) / 2, k, k), Gaya.Teks);
+            string s = Isi.Text;
+            int x0 = X0, w = Width - x0 - Gaya.S(12);
+            if (s.Length == 0) { geser = 0; if (!Isi.Focused) Gaya.Tulis(g, "Search programs", f, new Rectangle(x0, 0, w, Height), Gaya.Teks, Gaya.Baris); }
+            int a = Isi.SelectionStart, b = a + Isi.SelectionLength;
+            int xa = Gaya.Lebar(g, s.Substring(0, a), f), xb = Gaya.Lebar(g, s.Substring(0, b), f);
+            if (xb - geser > w) geser = xb - w;
+            if (xa - geser < 0) geser = xa;
+            g.SetClip(new Rectangle(x0 - Gaya.S(2), 0, w + Gaya.S(4), Height));
+            if (b > a && Isi.Focused) using (Brush h = new SolidBrush(Color.FromArgb(110, 255, 255, 255)))
+                g.FillRectangle(h, x0 + xa - geser, Gaya.S(9), xb - xa, Height - Gaya.S(18));
+            Gaya.Tulis(g, s, f, new Rectangle(x0 - geser, 0, Gaya.Lebar(g, s, f) + 4, Height), Gaya.Teks, Gaya.Baris);
+            if (nyala && a == b) using (Pen p = new Pen(Gaya.Teks, Gaya.S(1))) g.DrawLine(p, x0 + xa - geser, Gaya.S(11), x0 + xa - geser, Height - Gaya.S(12));
+            g.ResetClip();
         }
     }
 
     class WarnaMenu : ProfessionalColorTable
     {
-        public override Color ToolStripDropDownBackground { get { return Gaya.Kotak; } }
-        public override Color ImageMarginGradientBegin { get { return Gaya.Kotak; } }
-        public override Color ImageMarginGradientMiddle { get { return Gaya.Kotak; } }
-        public override Color ImageMarginGradientEnd { get { return Gaya.Kotak; } }
-        public override Color MenuBorder { get { return Gaya.Garis; } }
-        public override Color MenuItemBorder { get { return Gaya.KotakHover; } }
-        public override Color MenuItemSelected { get { return Gaya.KotakHover; } }
-        public override Color MenuItemSelectedGradientBegin { get { return Gaya.KotakHover; } }
-        public override Color MenuItemSelectedGradientEnd { get { return Gaya.KotakHover; } }
+        public override Color ToolStripDropDownBackground { get { return Gaya.Menu; } }
+        public override Color ImageMarginGradientBegin { get { return Gaya.Menu; } }
+        public override Color ImageMarginGradientMiddle { get { return Gaya.Menu; } }
+        public override Color ImageMarginGradientEnd { get { return Gaya.Menu; } }
+        public override Color MenuBorder { get { return Gaya.MenuTepi; } }
+        public override Color MenuItemBorder { get { return Gaya.MenuSorot; } }
+        public override Color MenuItemSelected { get { return Gaya.MenuSorot; } }
+        public override Color MenuItemSelectedGradientBegin { get { return Gaya.MenuSorot; } }
+        public override Color MenuItemSelectedGradientEnd { get { return Gaya.MenuSorot; } }
     }
 
-    class HalamanProgram : Panel
+    class HalamanProgram : Lapisan
     {
         readonly Kepala kepala = new Kepala(Ikon.Program, "Uninstall a program");
         readonly Tombol hapus = new Tombol("Uninstall", true), ubah = new Tombol("Change", false), perbaiki = new Tombol("Repair", false);
@@ -1320,23 +1892,11 @@ namespace RefresherApp
 
         public HalamanProgram()
         {
-            BackColor = Gaya.Latar;
             kepala.Controls.Add(hapus); kepala.Controls.Add(ubah); kepala.Controls.Add(perbaiki);
-            update.Alas = fitur.Alas = Gaya.Latar;
             Controls.Add(kepala); Controls.Add(cari); Controls.Add(update); Controls.Add(fitur); Controls.Add(Tabel);
-            foreach (string s in new string[] { "Name", "Publisher", "Installed On", "Size", "Version" }) Tabel.Columns.Add(s);
-            Tabel.Columns[3].TextAlign = HorizontalAlignment.Right;
-            Tabel.AccessibleName = "Installed programs";
-
-            Tabel.SelectedIndexChanged += delegate { AturTombol(); };
-            Tabel.ItemActivate += delegate { if (hapus.Enabled) Hapus(); };
-            Tabel.ColumnClick += delegate(object o, ColumnClickEventArgs e)
-            {
-                Tabel.Turun = e.Column == Tabel.KolomUrut && !Tabel.Turun;
-                Tabel.KolomUrut = e.Column;
-                Susun();
-                Tabel.SegarkanJudul();
-            };
+            Tabel.PilihanBerubah += delegate { AturTombol(); };
+            Tabel.Dijalankan += delegate { if (hapus.Enabled) Hapus(); };
+            Tabel.UrutanBerubah += delegate { Susun(); };
             cari.Isi.TextChanged += delegate { Susun(); };
             hapus.Click += delegate { Hapus(); };
             ubah.Click += delegate { Aplikasi a = Terpilih(); if (a != null) Jalan(a, a.PerintahUbah); };
@@ -1408,7 +1968,7 @@ namespace RefresherApp
             try { if (IsHandleCreated) Invoke(aksi); } catch (InvalidOperationException) { }
         }
 
-        Aplikasi Terpilih() { return Tabel.SelectedItems.Count == 0 ? null : (Aplikasi)Tabel.SelectedItems[0].Tag; }
+        Aplikasi Terpilih() { return Tabel.Terpilih; }
 
         void AturTombol()
         {
@@ -1454,57 +2014,34 @@ namespace RefresherApp
                     if (a.Ukuran > 0) total += a.Ukuran;
                 }
             l.Sort(Banding);
-            Tabel.BeginUpdate();
-            Tabel.Items.Clear();
-            ListViewItem pilih = null;
-            List<ListViewItem> isi = new List<ListViewItem>();
-            foreach (Aplikasi a in l)
-            {
-                ListViewItem i = new ListViewItem(new string[] { a.Nama, a.Penerbit,
-                    a.Tanggal == null ? "" : a.Tanggal.Value.ToString("d MMM yyyy", CultureInfo.InvariantCulture),
-                    a.Ukuran < 0 ? "" : Gaya.Ukuran(a.Ukuran), a.Versi });
-                i.Tag = a;
-                if (a.Id == id) pilih = i;
-                isi.Add(i);
-            }
-            Tabel.Items.AddRange(isi.ToArray());
-            if (pilih != null) { pilih.Selected = true; pilih.Focused = true; pilih.EnsureVisible(); }
-            Tabel.EndUpdate();
+            Tabel.Kosong = semua.Count == 0 ? null : "No programs match your search.";
+            Tabel.Isi(l, id);
             AturTombol();
-            AturKolom();
             kepala.Isi("Pick a program, then choose what to do with it.", kata.Length == 0 ? "Installed:" : "Found:",
                 Gaya.Ribuan(l.Count) + (l.Count == 1 ? " program" : " programs") + (total > 0 ? ", " + Gaya.Ukuran(total) : ""));
         }
 
-        void AturKolom()
-        {
-            if (Tabel.Columns.Count < 5) return;
-            bool gulir = Tabel.Items.Count * Gaya.S(36) + Gaya.S(30) > Tabel.Height;
-            int w = Tabel.Width - (gulir ? SystemInformation.VerticalScrollBarWidth : 0);
-            int tgl = Gaya.S(108), uk = Gaya.S(88), ver = Gaya.S(124), sisa = Math.Max(Gaya.S(280), w - tgl - uk - ver);
-            int nama = sisa * 60 / 100;
-            int[] l = { nama, sisa - nama, tgl, uk, ver };
-            for (int i = 0; i < 5; i++) if (Tabel.Columns[i].Width != l[i]) Tabel.Columns[i].Width = l[i];
-        }
+        protected override void Gambar(Graphics g) { Gaya.Panel(g, Rectangle.Inflate(Tabel.Bounds, Gaya.S(4), Gaya.S(4))); }
 
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            int m = Gaya.S(16), w = Width - 2 * m, bh = Gaya.S(40);
+            int m = Gaya.S(16), w = Width - m - Gaya.S(10), bh = Gaya.S(44), a = Gaya.S(2);
             if (w < Gaya.S(200) || Height < Gaya.S(200)) return;
-            kepala.SetBounds(m, m, w, Gaya.S(104));
-            int x = w - Gaya.S(20), by = (kepala.Height - bh) / 2;
+            kepala.SetBounds(m, a, w, Gaya.S(96));
+            int x = w - Gaya.S(18), by = (kepala.Height - bh) / 2;
             Tombol[] urut = { hapus, ubah, perbaiki };
             int[] lebar = { Gaya.S(140), Gaya.S(92), Gaya.S(92) };
-            for (int i = 0; i < 3; i++) { x -= lebar[i]; urut[i].SetBounds(x, by, lebar[i], bh); x -= Gaya.S(8); }
+            for (int i = 0; i < 3; i++) { x -= lebar[i]; urut[i].SetBounds(x, by, lebar[i], bh); x -= Gaya.S(6); }
             kepala.BatasKanan = x - Gaya.S(6);
-            int y = kepala.Bottom + Gaya.S(14);
+            int y = kepala.Bottom + Gaya.S(10);
             fitur.SetBounds(m + w - Gaya.S(144), y, Gaya.S(144), bh);
-            update.SetBounds(fitur.Left - Gaya.S(8) - Gaya.S(140), y, Gaya.S(140), bh);
-            cari.SetBounds(m, y, Math.Max(Gaya.S(120), update.Left - Gaya.S(12) - m), bh);
-            y += bh + Gaya.S(14);
-            Tabel.SetBounds(m, y, w, Math.Max(Gaya.S(80), Height - y - m));
-            AturKolom();
+            update.SetBounds(fitur.Left - Gaya.S(6) - Gaya.S(140), y, Gaya.S(140), bh);
+            cari.SetBounds(m, y, Math.Max(Gaya.S(120), update.Left - Gaya.S(6) - m), bh);
+            y += bh + Gaya.S(10);
+            int t = Gaya.S(5);
+            Tabel.SetBounds(m + t, y + t, w - 2 * t, Math.Max(Gaya.S(80), Height - y - Gaya.S(10) - 2 * t));
+            Invalidate();
         }
 
         void Buka(string exe, string arg)
@@ -1567,28 +2104,27 @@ namespace RefresherApp
         }
     }
 
-    // Pengatur transparansi jendela, 0 sampai 40 persen.
+    // 100 = jernih penuh, makin kecil makin gelap (bukan makin keruh).
     class Penggeser : Interaktif
     {
-        const string Kunci = @"Software\Refresher";
-        const int Maks = 40;
-        public int Nilai;
+        const int Maks = 100;
+        public int Nilai = 75;
         public event EventHandler Berubah;
-        readonly Font f = new Font("Segoe UI", 9f);
+        readonly Font f = Aksara.Buat(false, 9f);
 
         public Penggeser()
         {
             AccessibleRole = AccessibleRole.Slider;
-            Nilai = 10;
-            try
-            {
-                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Kunci))
-                {
-                    object o = k == null ? null : k.GetValue("Transparency");
-                    if (o is int) Nilai = Math.Max(0, Math.Min(Maks, (int)o));
-                }
-            }
-            catch (Exception) { }
+            object o = Gaya.BacaSetelan("Clarity");
+            if (o is int) Nilai = Math.Max(0, Math.Min(Maks, (int)o));
+            Terapkan();
+        }
+
+        void Terapkan()
+        {
+            int gelap = Maks - Nilai;
+            Gaya.Dasar = Color.FromArgb(34 + gelap * 196 / Maks, 0, 0, 0);
+            Gaya.Kelam = Color.FromArgb(118 + gelap * 72 / Maks, 0, 0, 0);
             AccessibleName = "Transparency " + Nilai + "%";
         }
 
@@ -1597,15 +2133,9 @@ namespace RefresherApp
             n = Math.Max(0, Math.Min(Maks, n));
             if (n == Nilai) return;
             Nilai = n;
-            AccessibleName = "Transparency " + n + "%";
+            Terapkan();
             Invalidate();
             if (Berubah != null) Berubah(this, EventArgs.Empty);
-        }
-
-        void Simpan()
-        {
-            try { using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Kunci)) k.SetValue("Transparency", Nilai); }
-            catch (Exception) { }
         }
 
         int Kiri { get { return Gaya.S(12); } }
@@ -1614,35 +2144,63 @@ namespace RefresherApp
 
         protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) Dari(e.X); }
         protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); if (e.Button == MouseButtons.Left) Dari(e.X); }
-        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); Simpan(); }
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); Gaya.SimpanSetelan("Clarity", Nilai); }
         protected override bool IsInputKey(Keys k) { return k == Keys.Left || k == Keys.Right || base.IsInputKey(k); }
         protected override void OnKeyDown(KeyEventArgs e)
         {
             if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Right)
             {
-                Setel(Nilai + (e.KeyCode == Keys.Right ? 2 : -2));
-                Simpan();
+                Setel(Nilai + (e.KeyCode == Keys.Right ? 5 : -5));
+                Gaya.SimpanSetelan("Clarity", Nilai);
                 e.Handled = true;
             }
             base.OnKeyDown(e);
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void Gambar(Graphics g)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Gaya.Sisi);
             Rectangle t = new Rectangle(Kiri, 0, Panjang, Gaya.S(24));
-            TextRenderer.DrawText(g, "Transparency", f, t, Gaya.Redup, Gaya.Baris);
-            TextRenderer.DrawText(g, Nilai + "%", f, t, Gaya.Teks, Gaya.Baris | TextFormatFlags.Right);
-            int h = Gaya.S(4), y = Gaya.S(36), d = Gaya.S(14), x = Kiri + Panjang * Nilai / Maks;
+            Gaya.Tulis(g, "Transparency", f, t, Gaya.Teks, Gaya.Baris);
+            Gaya.Tulis(g, Nilai + "%", f, t, Gaya.Teks, Gaya.Baris | TextFormatFlags.Right);
+            int h = Gaya.S(4), y = Gaya.S(36), d = Gaya.S(16), x = Kiri + d / 2 + (Panjang - d) * Nilai / Maks;
             using (GraphicsPath p = Gaya.Bulat(new Rectangle(Kiri, y - h / 2, Panjang, h), h / 2))
-            using (Brush b = new SolidBrush(Gaya.KotakHover)) g.FillPath(b, p);
-            if (x - Kiri > h)
-                using (GraphicsPath p = Gaya.Bulat(new Rectangle(Kiri, y - h / 2, x - Kiri, h), h / 2))
-                using (Brush b = new SolidBrush(Gaya.Aksen)) g.FillPath(b, p);
-            using (Brush b = new SolidBrush(hover ? Gaya.AksenHover : Gaya.Aksen)) g.FillEllipse(b, x - d / 2, y - d / 2, d, d);
+            {
+                using (Pen n = new Pen(Color.FromArgb(40, 0, 0, 0), 2)) g.DrawPath(n, p);
+                using (Brush b = new SolidBrush(Color.FromArgb(120, 255, 255, 255))) g.FillPath(b, p);
+            }
+            using (Brush b = new SolidBrush(Color.FromArgb(60, 0, 0, 0))) g.FillEllipse(b, x - d / 2 - 1, y - d / 2, d + 2, d + 2);
+            using (Brush b = new SolidBrush(Gaya.Teks)) g.FillEllipse(b, x - d / 2, y - d / 2, d, d);
             if (Cincin) using (Pen pn = new Pen(Gaya.Teks, Gaya.S(1))) g.DrawEllipse(pn, x - d / 2 - Gaya.S(3), y - d / 2 - Gaya.S(3), d + Gaya.S(6), d + Gaya.S(6));
+        }
+    }
+
+    // Apa yang ada di belakang jendela dibuat buram, supaya tulisan lebih mudah dibaca.
+    class SakelarBlur : Interaktif
+    {
+        public bool Nyala;
+        public event EventHandler Berubah;
+        readonly Font f = Aksara.Buat(false, 9f);
+        public SakelarBlur()
+        {
+            AccessibleRole = AccessibleRole.CheckButton;
+            object o = Gaya.BacaSetelan("GlassBlur");
+            Nyala = o is int && (int)o != 0;
+            AccessibleName = Nyala ? "Blur, on" : "Blur, off";
+        }
+        protected override void OnClick(EventArgs e)
+        {
+            base.OnClick(e);
+            Nyala = !Nyala;
+            AccessibleName = Nyala ? "Blur, on" : "Blur, off";
+            Gaya.SimpanSetelan("GlassBlur", Nyala ? 1 : 0);
+            Invalidate();
+            if (Berubah != null) Berubah(this, EventArgs.Empty);
+        }
+        protected override void Gambar(Graphics g)
+        {
+            int sw = Gaya.S(38), sh = Gaya.S(22), x = Gaya.S(12);
+            Gaya.Tulis(g, "Blur", f, new Rectangle(x, 0, Width - 2 * x - sw, Height), Gaya.Teks, Gaya.Baris);
+            Gaya.Sakelar(g, new Rectangle(Width - x - sw, (Height - sh) / 2, sw, sh), Nyala, Cincin);
         }
     }
 
@@ -1651,10 +2209,10 @@ namespace RefresherApp
     {
         readonly Ikon ikon;
         bool aktif;
+        readonly Font huruf = Aksara.Buat(true, 9.75f);
         public ItemMenu(Ikon ikon, string teks)
         {
             this.ikon = ikon; Text = teks;
-            Font = new Font("Segoe UI Semibold", 9.75f);
             AccessibleRole = AccessibleRole.PageTab;
         }
         public bool Aktif
@@ -1662,21 +2220,55 @@ namespace RefresherApp
             get { return aktif; }
             set { aktif = value; AccessibleName = Text + (value ? ", current page" : ""); Invalidate(); }
         }
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void Gambar(Graphics g)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Gaya.Sisi);
-            Rectangle r = new Rectangle(1, 1, Width - 3, Height - 3);
-            using (GraphicsPath p = Gaya.Bulat(r, Gaya.S(8)))
+            using (GraphicsPath p = Gaya.Bulat(new Rectangle(2, 2, Width - 5, Height - 5), Gaya.S(10)))
             {
-                if (aktif || hover) using (Brush b = new SolidBrush(aktif ? Gaya.AksenGelap : Gaya.Kotak)) g.FillPath(b, p);
-                if (Cincin) using (Pen pn = new Pen(Gaya.Teks, Gaya.S(1))) g.DrawPath(pn, p);
+                if (hover) using (Brush b = new SolidBrush(Gaya.Sorot)) g.FillPath(b, p);
+                if (aktif || Cincin) Gaya.Lembar(g, p, Cincin ? 255 : 120, 3, aktif);
             }
             int k = Gaya.S(20);
-            Gaya.GambarIkon(g, ikon, new Rectangle(Gaya.S(12), (Height - k) / 2, k, k), aktif ? Gaya.Aksen : Gaya.Redup);
-            TextRenderer.DrawText(g, Text, Font, new Rectangle(Gaya.S(42), 0, Width - Gaya.S(46), Height),
-                aktif ? Gaya.Teks : Gaya.Redup, Gaya.Baris | TextFormatFlags.EndEllipsis);
+            Gaya.GambarIkon(g, ikon, new Rectangle(Gaya.S(13), (Height - k) / 2, k, k), Gaya.Teks);
+            Gaya.Tulis(g, Text, huruf, new Rectangle(Gaya.S(44), 0, Width - Gaya.S(48), Height), Gaya.Teks, Gaya.Baris | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    // Tombol kecil di kanan atas: 0 = minimize, 1 = maximize, 2 = close.
+    class TombolJendela : Interaktif
+    {
+        readonly int jenis;
+        public TombolJendela(int jenis)
+        {
+            this.jenis = jenis;
+            TabStop = false;
+            SetStyle(ControlStyles.Selectable, false);
+            Cursor = Cursors.Default;
+            AccessibleRole = AccessibleRole.PushButton;
+            AccessibleName = jenis == 0 ? "Minimize" : jenis == 1 ? "Maximize" : "Close";
+        }
+        protected override void Gambar(Graphics g)
+        {
+            bool tutup = jenis == 2 && hover;
+            if (hover)
+                using (GraphicsPath p = Gaya.Bulat(new Rectangle(Gaya.S(3), Gaya.S(3), Width - Gaya.S(6), Height - Gaya.S(6)), Gaya.S(7)))
+                using (Brush b = new SolidBrush(tutup ? Gaya.Teks : Color.FromArgb(56, 255, 255, 255))) g.FillPath(b, p);
+            int u = Gaya.S(10), x = (Width - u) / 2, y = (Height - u) / 2;
+            if (!tutup) Garis(g, Color.FromArgb(70, 0, 0, 0), 3.4f, x, y, u);
+            Garis(g, tutup ? Gaya.Gelap : Gaya.Teks, 1.2f, x, y, u);
+        }
+        void Garis(Graphics g, Color c, float t, int x, int y, int u)
+        {
+            Form f = FindForm();
+            using (Pen p = new Pen(c, t * Gaya.Skala))
+                if (jenis == 0) g.DrawLine(p, x, y + u / 2f, x + u, y + u / 2f);
+                else if (jenis == 2) { g.DrawLine(p, x, y, x + u, y + u); g.DrawLine(p, x + u, y, x, y + u); }
+                else if (f != null && f.WindowState == FormWindowState.Maximized)
+                {
+                    int s = Gaya.S(3);
+                    g.DrawRectangle(p, x, y + s, u - s, u - s);
+                    g.DrawLines(p, new Point[] { new Point(x + s, y + s), new Point(x + s, y), new Point(x + u, y), new Point(x + u, y + u - s), new Point(x + u - s, y + u - s) });
+                }
+                else g.DrawRectangle(p, x, y, u, u);
         }
     }
 
@@ -1689,24 +2281,53 @@ namespace RefresherApp
         readonly Pita pita = TargetFolder.Admin() ? null : new Pita();
         readonly Tombol pindai = new Tombol("Rescan", false), semua = new Tombol("Select all", false),
             bersihkan = new Tombol("Clean up", true);
-        readonly Panel sisi = new Panel(), pembersih = new Panel();
+        readonly Lapisan sisi = new Sisi(), pembersih = new Lapisan();
         readonly HalamanProgram program;
         readonly ItemMenu menuPembersih = new ItemMenu(Ikon.Sapu, "Cleaner"), menuProgram = new ItemMenu(Ikon.Program, "Uninstall a program");
         readonly Penggeser transparan = new Penggeser();
+        readonly SakelarBlur blur = new SakelarBlur();
+        readonly TombolJendela kecil = new TombolJendela(0), besar = new TombolJendela(1), tutup = new TombolJendela(2);
+        readonly Font fJudul = Aksara.Buat(false, 9f);
+        bool tepiWindows;
         bool sibuk, tutupSetelahSelesai;
 
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr h, int atribut, ref int nilai, int ukuran);
-        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
-        static extern int SetWindowTheme(IntPtr h, string tema, string id);
+        [StructLayout(LayoutKind.Sequential)]
+        struct Belakang { public int bendera; public bool nyala; public IntPtr wilayah; public bool maksimal; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Aksen { public int keadaan, bendera, warna, animasi; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct DataAksen { public int atribut; public IntPtr data; public IntPtr ukuran; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Kotak { public int kiri, atas, kanan, bawah; }
+        [DllImport("dwmapi.dll")]
+        static extern int DwmEnableBlurBehindWindow(IntPtr h, ref Belakang b);
+        [DllImport("user32.dll")]
+        static extern int SetWindowCompositionAttribute(IntPtr h, ref DataAksen d);
+        [DllImport("gdi32.dll")]
+        static extern IntPtr CreateRectRgn(int a, int b, int c, int d);
+        [DllImport("gdi32.dll")]
+        static extern bool DeleteObject(IntPtr o);
+        [DllImport("user32.dll")]
+        static extern int GetWindowLongW(IntPtr h, int n);
+        [DllImport("user32.dll")]
+        static extern int SetWindowLongW(IntPtr h, int n, int nilai);
+        [DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr h, IntPtr s, int x, int y, int w, int t, uint b);
+        [DllImport("user32.dll")]
+        static extern bool IsZoomed(IntPtr h);
+        [DllImport("user32.dll")]
+        static extern int GetSystemMetrics(int n);
 
         public Jendela(List<Target> target)
         {
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) Gaya.Skala = g.DpiX / 96f;
             AutoScaleMode = AutoScaleMode.None;
             Text = "Refresher";
-            BackColor = pembersih.BackColor = Gaya.Latar;
-            sisi.BackColor = Gaya.Sisi;
+            FormBorderStyle = FormBorderStyle.None;     // bingkainya dipasang sendiri di OnHandleCreated
+            BackColor = Color.Black;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.Opaque | ControlStyles.ResizeRedraw, true);
             program = new HalamanProgram();
             StartPosition = FormStartPosition.CenterScreen;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
@@ -1715,10 +2336,8 @@ namespace RefresherApp
             foreach (Target t in target)
             {
                 BarisTarget b = new BarisTarget(t);
-                b.Pertama = baris.Count == 0;
-                b.Terakhir = baris.Count == target.Count - 1;
                 b.PilihanBerubah += delegate { Segarkan(); };
-                baris.Add(b); daftar.Controls.Add(b);
+                baris.Add(b); daftar.Tambah(b);
             }
             pembersih.Controls.Add(kepala);
             if (pita != null)
@@ -1728,9 +2347,13 @@ namespace RefresherApp
             }
             pembersih.Controls.Add(daftar);
             pembersih.Controls.Add(kartu);
-            sisi.Controls.Add(menuPembersih); sisi.Controls.Add(menuProgram); sisi.Controls.Add(transparan);
-            transparan.Berubah += delegate { Opacity = 1 - transparan.Nilai / 100.0; };
-            Opacity = 1 - transparan.Nilai / 100.0;
+            sisi.Controls.Add(menuPembersih); sisi.Controls.Add(menuProgram); sisi.Controls.Add(blur); sisi.Controls.Add(transparan);
+            transparan.Berubah += delegate { Invalidate(true); Update(); };
+            blur.Berubah += delegate { Kacakan(); };
+            Controls.Add(kecil); Controls.Add(besar); Controls.Add(tutup);
+            kecil.Click += delegate { WindowState = FormWindowState.Minimized; };
+            besar.Click += delegate { WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized; };
+            tutup.Click += delegate { Close(); };
             program.Visible = false;
             menuPembersih.Aktif = true;
             Controls.Add(sisi); Controls.Add(pembersih); Controls.Add(program);
@@ -1738,11 +2361,10 @@ namespace RefresherApp
             menuProgram.Click += delegate { Halaman(true); };
             kartu.Tombol.Click += delegate { MulaiUlangExplorer(); };
 
-            int tinggi = Gaya.S(16 + 104 + 14 + 16 + (pita == null ? 0 : 66) + 86) + target.Count * TinggiBaris;
+            int tinggi = AtasIsi + Gaya.S(2 + 96 + 10 + (pita == null ? 0 : 60 + 10) + 10 + 68 + 10 + 6) + daftar.TinggiIsi;
             Rectangle area = Screen.PrimaryScreen.WorkingArea;
-            ClientSize = new Size(Math.Min(Gaya.S(820) + LebarSisi, area.Width - Gaya.S(40)), Math.Min(tinggi, area.Height - Gaya.S(60)));
-            MinimumSize = new Size(Gaya.S(780) + LebarSisi, Gaya.S(480));
-
+            Size = new Size(Math.Min(Gaya.S(860) + LebarSisi, area.Width - Gaya.S(40)), Math.Min(tinggi, area.Height - Gaya.S(40)));
+            MinimumSize = new Size(Gaya.S(760) + LebarSisi, Gaya.S(480));
             pindai.Click += delegate { MulaiPindai(); };
             semua.Click += delegate
             {
@@ -1762,8 +2384,9 @@ namespace RefresherApp
             Segarkan();
         }
 
-        static int TinggiBaris { get { return Gaya.S(80); } }
-        static int LebarSisi { get { return Gaya.S(204); } }
+        static int LebarSisi { get { return Gaya.S(228); } }
+        static int AtasIsi { get { return Gaya.S(40); } }       // tinggi bilah judul
+        static int Pinggir { get { return Gaya.S(6); } }        // jalur untuk mengubah ukuran jendela
 
         void Halaman(bool keProgram)
         {
@@ -1800,18 +2423,124 @@ namespace RefresherApp
                 Program.Jawab();
                 return;
             }
+            if (m.Msg == 0x83 && m.WParam != IntPtr.Zero)       // WM_NCCALCSIZE: seluruh jendela jadi area kaca
+            {
+                if (IsZoomed(Handle))
+                {
+                    Kotak k = (Kotak)Marshal.PtrToStructure(m.LParam, typeof(Kotak));
+                    int dx = GetSystemMetrics(32) + GetSystemMetrics(92), dy = GetSystemMetrics(33) + GetSystemMetrics(92);
+                    k.kiri += dx; k.kanan -= dx; k.atas += dy; k.bawah -= dy;
+                    Marshal.StructureToPtr((object)k, m.LParam, false);
+                }
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            if (m.Msg == 0x85) { m.Result = IntPtr.Zero; return; }          // WM_NCPAINT: tidak ada bingkai lama
+            if (m.Msg == 0x86) { m.LParam = new IntPtr(-1); DefWndProc(ref m); return; }    // WM_NCACTIVATE
             base.WndProc(ref m);
+            if (m.Msg == 0x84 && m.Result == new IntPtr(1)) m.Result = new IntPtr(Kena(m.LParam));
+        }
+
+        // Pinggir jendela untuk mengubah ukuran, bilah atas untuk menggeser.
+        int Kena(IntPtr l)
+        {
+            int v = unchecked((int)l.ToInt64());
+            Point p = PointToClient(new Point((short)(v & 0xffff), (short)(v >> 16)));
+            if (WindowState != FormWindowState.Maximized)
+            {
+                int t = Pinggir, s = Gaya.S(16);
+                bool a = p.Y < t, b = p.Y >= ClientSize.Height - t, k = p.X < t, n = p.X >= ClientSize.Width - t;
+                if (a || b || k || n)
+                {
+                    bool kk = p.X < s, kn = p.X >= ClientSize.Width - s, ka = p.Y < s, kb = p.Y >= ClientSize.Height - s;
+                    if (ka && kk) return 13;
+                    if (ka && kn) return 14;
+                    if (kb && kk) return 16;
+                    if (kb && kn) return 17;
+                    return a ? 12 : b ? 15 : k ? 10 : 11;
+                }
+            }
+            return p.Y < AtasIsi ? 2 : 1;
+        }
+
+        // Meminta Windows memakai alpha jendela ini, dengan atau tanpa buram di belakangnya.
+        void Kacakan()
+        {
+            try
+            {
+                Belakang b = new Belakang();
+                b.bendera = 3; b.nyala = true; b.wilayah = CreateRectRgn(0, 0, -1, -1);
+                int h = DwmEnableBlurBehindWindow(Handle, ref b);
+                DeleteObject(b.wilayah);
+                Aksen a = new Aksen();
+                a.keadaan = blur.Nyala ? 3 : 0;
+                IntPtr p = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Aksen)));
+                try
+                {
+                    Marshal.StructureToPtr((object)a, p, false);
+                    DataAksen d = new DataAksen();
+                    d.atribut = 19; d.data = p; d.ukuran = new IntPtr(Marshal.SizeOf(typeof(Aksen)));
+                    Program.Catat("kaca: " + h + ", blur " + a.keadaan + ": " + SetWindowCompositionAttribute(Handle, ref d));
+                }
+                finally { Marshal.FreeHGlobal(p); }
+            }
+            catch (Exception e) { Program.Catat("kaca tidak tersedia: " + e.Message); }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (ClientSize.Width < 1 || ClientSize.Height < 1 || e.ClipRectangle.Width < 1 || e.ClipRectangle.Height < 1) return;
+            using (Kanvas k = new Kanvas(e, ClientSize.Width, ClientSize.Height, Rectangle.Empty))
+            {
+                Graphics g = k.G;
+                int u = Gaya.S(17), x = Gaya.S(28);
+                Segar(g, new Rectangle(x, (AtasIsi - u) / 2, u, u));
+                Gaya.Tulis(g, "Refresher", fJudul, new Rectangle(x + u + Gaya.S(9), 0, Gaya.S(140), AtasIsi), Gaya.Teks, Gaya.Baris);
+                if (WindowState != FormWindowState.Maximized)
+                {
+                    Rectangle r = new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+                    // Tepi jendela seperti kaca tebal: satu garis terang, lalu cahayanya meredup ke dalam.
+                    int[] a = { 150, 62, 40, 24, 13, 6 };
+                    for (int i = tepiWindows ? 1 : 0; i < a.Length; i++)
+                        using (Pen p = Gaya.PenaTepi(r, a[i], 1)) g.DrawRectangle(p, i, i, r.Width - 2 * i, r.Height - 2 * i);
+                }
+            }
+        }
+
+        // Lambang Refresher: panah melingkar.
+        static void Segar(Graphics g, Rectangle r)
+        {
+            GraphicsState st = g.Save();
+            g.TranslateTransform(r.X, r.Y);
+            g.ScaleTransform(r.Width / 24f, r.Height / 24f);
+            for (int i = 0; i < 2; i++)
+                using (Pen p = new Pen(i == 0 ? Color.FromArgb(70, 0, 0, 0) : Gaya.Teks, i == 0 ? 4.8f : 2.4f))
+                {
+                    p.StartCap = p.EndCap = LineCap.Round; p.LineJoin = LineJoin.Round;
+                    g.DrawArc(p, 4, 4, 16, 16, 0, 312);
+                    g.DrawLines(p, new PointF[] { new PointF(20, 3), new PointF(20, 8), new PointF(15, 8) });
+                }
+            g.Restore(st);
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
             try { ChangeWindowMessageFilterEx(Handle, (uint)Program.PesanTampil, 1, IntPtr.Zero); } catch (Exception) { }
-            // Bilah judul dan scrollbar gelap; diabaikan di Windows yang belum mendukung.
+            // WinForms mengira jendela ini tanpa bingkai, jadi ukurannya tidak salah hitung. Gaya aslinya dipasang di sini
+            // supaya geser, snap, animasi, dan maximize tetap seperti jendela biasa.
+            SetWindowLongW(Handle, -16, GetWindowLongW(Handle, -16) | 0x00CF0000);
+            SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x37);
             try { int ya = 1; if (DwmSetWindowAttribute(Handle, 20, ref ya, 4) != 0) DwmSetWindowAttribute(Handle, 19, ref ya, 4); } catch (Exception) { }
-            // Windows 11: bilah judul ikut warna sage (35 = DWMWA_CAPTION_COLOR, format BGR).
-            try { int w = Gaya.Sisi.R | Gaya.Sisi.G << 8 | Gaya.Sisi.B << 16; DwmSetWindowAttribute(Handle, 35, ref w, 4); } catch (Exception) { }
-            try { SetWindowTheme(daftar.Handle, "DarkMode_Explorer", null); SetWindowTheme(program.Tabel.Handle, "DarkMode_Explorer", null); } catch (Exception) { }
+            // Windows 11: sudut membulat (33) dan garis tepi abu muda (34). Di Windows 10 garisnya digambar sendiri.
+            try
+            {
+                int bulat = 2, tepi = 0x00B4B4B4;
+                DwmSetWindowAttribute(Handle, 33, ref bulat, 4);
+                tepiWindows = DwmSetWindowAttribute(Handle, 34, ref tepi, 4) == 0;
+            }
+            catch (Exception) { }
+            Kacakan();
         }
 
         protected override void OnResize(EventArgs e) { base.OnResize(e); Susun(); }
@@ -1819,35 +2548,36 @@ namespace RefresherApp
         void Susun()
         {
             if (WindowState == FormWindowState.Minimized) return;
-            int l = LebarSisi, tinggi = ClientSize.Height, n = Gaya.S(12);
-            sisi.SetBounds(0, 0, l, tinggi);
-            menuPembersih.SetBounds(n, Gaya.S(16), l - 2 * n, Gaya.S(42));
-            menuProgram.SetBounds(n, Gaya.S(62), l - 2 * n, Gaya.S(42));
-            transparan.SetBounds(n, tinggi - Gaya.S(60), l - 2 * n, Gaya.S(48));
-            pembersih.SetBounds(l, 0, ClientSize.Width - l, tinggi);
-            program.SetBounds(l, 0, ClientSize.Width - l, tinggi);
-            int m = Gaya.S(16), w = pembersih.Width - 2 * m;
-            kepala.SetBounds(m, m, w, Gaya.S(104));
-            int bh = Gaya.S(40), by = (kepala.Height - bh) / 2, x = w - Gaya.S(20);
+            int l = LebarSisi, e = Pinggir, a = AtasIsi, n = Gaya.S(6), tw = Gaya.S(42), th = Gaya.S(34);
+            tutup.SetBounds(ClientSize.Width - e - tw, Gaya.S(3), tw, th);
+            besar.SetBounds(tutup.Left - tw, Gaya.S(3), tw, th);
+            kecil.SetBounds(besar.Left - tw, Gaya.S(3), tw, th);
+            int tinggi = ClientSize.Height - a - e, lp = ClientSize.Width - l + Gaya.S(4) - e;
+            sisi.SetBounds(Gaya.S(14), a + Gaya.S(2), l - Gaya.S(14), tinggi - Gaya.S(12));
+            int ls = sisi.Width - 2 * n, ts = sisi.Height - Gaya.S(6);
+            menuPembersih.SetBounds(n, n, ls, Gaya.S(44));
+            menuProgram.SetBounds(n, n + Gaya.S(46), ls, Gaya.S(44));
+            transparan.SetBounds(n, ts - Gaya.S(52), ls, Gaya.S(50));
+            blur.SetBounds(n, transparan.Top - Gaya.S(40), ls, Gaya.S(34));
+            pembersih.SetBounds(l - Gaya.S(4), a, lp, tinggi);
+            program.SetBounds(l - Gaya.S(4), a, lp, tinggi);
+            int m = Gaya.S(16), w = lp - m - Gaya.S(10), jarak = Gaya.S(10);
+            kepala.SetBounds(m, Gaya.S(2), w, Gaya.S(96));
+            int bh = Gaya.S(44), by = (kepala.Height - bh) / 2, x = w - Gaya.S(18);
             Tombol[] urut = { bersihkan, semua, pindai };
-            int[] lebar = { Gaya.S(124), Gaya.S(104), Gaya.S(104) };
-            for (int i = 0; i < 3; i++) { x -= lebar[i]; urut[i].SetBounds(x, by, lebar[i], bh); x -= Gaya.S(8); }
+            int[] lebar = { Gaya.S(124), Gaya.S(100), Gaya.S(100) };
+            for (int i = 0; i < 3; i++) { x -= lebar[i]; urut[i].SetBounds(x, by, lebar[i], bh); x -= Gaya.S(6); }
             kepala.BatasKanan = x - Gaya.S(6);
-            int y = kepala.Bottom + Gaya.S(14);
+            int y = kepala.Bottom + jarak;
             if (pita != null)
             {
-                pita.SetBounds(m, y, w, Gaya.S(52));
-                pita.Tombol.SetBounds(w - Gaya.S(20) - Gaya.S(160), Gaya.S(8), Gaya.S(160), Gaya.S(36));
-                y = pita.Bottom + Gaya.S(14);
+                pita.SetBounds(m, y, w, Gaya.S(60));
+                pita.Tombol.SetBounds(w - Gaya.S(18) - Gaya.S(132), Gaya.S(8), Gaya.S(132), bh);
+                y = pita.Bottom + jarak;
             }
-            daftar.SetBounds(m, y, w, Math.Max(Gaya.S(80), tinggi - y - m - Gaya.S(86)));
-            kartu.SetBounds(m, daftar.Bottom + Gaya.S(14), w, Gaya.S(72));
-            kartu.Tombol.SetBounds(w - Gaya.S(20) - Gaya.S(104), Gaya.S(16), Gaya.S(104), Gaya.S(40));
-            // Lebar dihitung sendiri supaya scrollbar mendatar tidak pernah muncul.
-            bool gulir = baris.Count * TinggiBaris > daftar.Height;
-            int lw = w - (gulir ? SystemInformation.VerticalScrollBarWidth + Gaya.S(8) : 0);
-            int geser = gulir ? daftar.AutoScrollPosition.Y : 0;
-            for (int i = 0; i < baris.Count; i++) baris[i].SetBounds(0, geser + i * TinggiBaris, lw, TinggiBaris);
+            daftar.SetBounds(m, y, w, Math.Max(Gaya.S(80), Math.Min(daftar.TinggiIsi, tinggi - y - jarak - Gaya.S(68) - jarak)));
+            kartu.SetBounds(m, daftar.Bottom + jarak, w, Gaya.S(68));
+            kartu.Tombol.SetBounds(w - Gaya.S(18) - Gaya.S(100), Gaya.S(12), Gaya.S(100), bh);
         }
 
         bool SemuaDipilih()
@@ -1935,10 +2665,10 @@ namespace RefresherApp
         static void Terapkan(BarisTarget b, Hasil h, string status)
         {
             b.Pindaian = h;
-            if (h.Masalah != null) b.Tampilkan("", h.Masalah, Gaya.Peringatan);
+            if (h.Masalah != null) b.Tampilkan("", h.Masalah);
             else if (h.Catatan != null)
-                b.Tampilkan(Gaya.Ukuran(h.Byte), (status == null ? "" : status + ". ") + h.Catatan, Gaya.Peringatan);
-            else b.Tampilkan(Gaya.Ukuran(h.Byte), status, Gaya.Redup);
+                b.Tampilkan(Gaya.Ukuran(h.Byte), (status == null ? "" : status + ". ") + h.Catatan);
+            else b.Tampilkan(Gaya.Ukuran(h.Byte), status);
         }
 
         // Thumbnail yang tadi terkunci dihapus sekalian saat Explorer mati.
@@ -1991,7 +2721,7 @@ namespace RefresherApp
                 foreach (BarisTarget b in dipilih)
                 {
                     BarisTarget x = b;
-                    KeUi(delegate { x.Tampilkan("", "Cleaning up…", Gaya.Aksen); });
+                    KeUi(delegate { x.Tampilkan("", "Cleaning up…"); });
                     Hasil h = Aman(x.Target.Bersihkan);
                     Hasil sisa = h.Masalah == null ? Aman(x.Target.Pindai) : h;
                     total += h.Byte; lewat += h.Dilewati; tunda += h.Tertunda;

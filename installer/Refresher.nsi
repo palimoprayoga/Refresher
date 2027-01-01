@@ -1,7 +1,7 @@
 ; Refresher installer. Buat dengan: makensis Refresher.nsi
 Unicode true
 !define NAMA "Refresher"
-!define VERSI "4.1.0"
+!define VERSI "5.3.0"
 !define KUNCI "Software\Microsoft\Windows\CurrentVersion\Uninstall\${NAMA}"
 
 !include "MUI2.nsh"
@@ -104,6 +104,7 @@ Section "${NAMA} (required)"
   SetShellVarContext all
   SetOutPath "$INSTDIR"
   File "..\Refresher.exe"
+  File "/oname=Font license.txt" "..\fonts\OFL.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\${NAMA}.lnk" "$INSTDIR\Refresher.exe"
   WriteRegStr HKLM "${KUNCI}" "DisplayName" "${NAMA}"
@@ -135,6 +136,7 @@ Section "Uninstall"
   ; Hanya file milik Refresher yang dihapus; isi lain di folder ini dibiarkan.
   Delete "$INSTDIR\Refresher.exe"
   Delete "$INSTDIR\Uninstall.exe"
+  Delete "$INSTDIR\Font license.txt"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${NAMA}.lnk"
   Delete "$DESKTOP\${NAMA}.lnk"
